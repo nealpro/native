@@ -555,6 +555,12 @@ pub fn build(b: *std.Build) void {
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "paint (GDK_PRIORITY_REDRAW," },
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static void native_sdk_gpu_surface_schedule_frame_emission" },
     });
+    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-fractional-surface-scale", "Verify Linux GTK geometry uses the fractional GDK surface scale when available", &.{
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static double native_sdk_surface_scale(GdkSurface *surface)" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "return gdk_surface_get_scale(surface);" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static double native_sdk_widget_scale(GtkWidget *widget)" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "const double widget_scale = native_sdk_widget_scale(GTK_WIDGET(area));" },
+    });
     addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-audio-buffering-clears-on-noop-resume", "Verify the Linux audio buffering flag drops when the 100% resume completes synchronously", &.{
         // The buffering flag normally drops at the PLAYING
         // state-changed message. When the refill's earlier PAUSED

@@ -866,6 +866,26 @@ static double native_sdk_gpu_surface_height(native_sdk_gtk_native_view_t *view) 
     return 0;
 }
 
+/* GTK exposes both the historical integer scale factor and the actual
+ * fractional surface scale. Wayland compositors can keep a monitor at a
+ * fractional logical density (for example 1.5), so geometry and GPU buffers
+ * must use the latter whenever the surface is available. */
+static double native_sdk_surface_scale(GdkSurface *surface) {
+    if (!surface) return 1.0;
+#if GTK_CHECK_VERSION(4, 12, 0)
+    return gdk_surface_get_scale(surface);
+#else
+    return (double)gdk_surface_get_scale_factor(surface);
+#endif
+}
+
+static double native_sdk_widget_scale(GtkWidget *widget) {
+    if (!widget) return 1.0;
+    GtkNative *native = gtk_widget_get_native(widget);
+    GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
+    return native_sdk_surface_scale(surface);
+}
+
 /* Emit a gpu_surface_resize when the widget's logical size or device scale
  * differ from the last emitted values. Returns 1 when an event was sent. */
 static int native_sdk_gpu_surface_sync_geometry(native_sdk_gtk_native_view_t *view, double width, double height, double scale) {
@@ -890,9 +910,9 @@ static int native_sdk_gpu_surface_sync_geometry(native_sdk_gtk_native_view_t *vi
 }
 
 /* notify::scale-factor on the drawing area (e.g. the window moved to a
- * monitor with a different device scale): report the new scale immediately
- * instead of waiting for the next frame tick, so the runtime can rebuild its
- * pixel buffers at the new density. */
+ * monitor with a different device scale): report the new surface scale
+ * immediately instead of waiting for the next frame tick, so the runtime can
+ * rebuild its pixel buffers at the new density. */
 static void native_sdk_gpu_surface_scale_changed(GObject *object, GParamSpec *pspec, gpointer data) {
     (void)object;
     (void)pspec;
@@ -901,7 +921,7 @@ static void native_sdk_gpu_surface_scale_changed(GObject *object, GParamSpec *ps
     const double width = native_sdk_gpu_surface_width(view);
     const double height = native_sdk_gpu_surface_height(view);
     if (width <= 0 || height <= 0) return;
-    const double scale = (double)gtk_widget_get_scale_factor(view->widget);
+    const double scale = native_sdk_widget_scale(view->widget);
     if (native_sdk_gpu_surface_sync_geometry(view, width, height, scale)) {
         gtk_widget_queue_draw(view->widget);
     }
@@ -941,7 +961,7 @@ static void native_sdk_gpu_surface_emit_frame(native_sdk_gtk_native_view_t *view
 
     const double width = native_sdk_gpu_surface_width(view);
     const double height = native_sdk_gpu_surface_height(view);
-    const double scale = (double)gtk_widget_get_scale_factor(view->widget);
+    const double scale = native_sdk_widget_scale(view->widget);
     if (width <= 0 || height <= 0) return;
 
     (void)native_sdk_gpu_surface_sync_geometry(view, width, height, scale);
@@ -1051,7 +1071,7 @@ static void native_sdk_gpu_surface_resized(GtkDrawingArea *area, int width, int 
     const double logical_width = native_sdk_gpu_surface_width(view);
     const double logical_height = native_sdk_gpu_surface_height(view);
     if (logical_width <= 0 || logical_height <= 0) return;
-    const double scale = (double)gtk_widget_get_scale_factor(view->widget);
+    const double scale = native_sdk_widget_scale(view->widget);
     if (native_sdk_gpu_surface_sync_geometry(view, logical_width, logical_height, scale)) {
         gtk_widget_queue_draw(view->widget);
     }
@@ -1076,7 +1096,7 @@ static void native_sdk_gpu_surface_draw(GtkDrawingArea *area, cairo_t *cr, int w
         const double device_scale_x = (double)view->gpu_buf_width / (double)width;
         const double device_scale_y = (double)view->gpu_buf_height / (double)height;
         cairo_surface_set_device_scale(surface, device_scale_x, device_scale_y);
-        const double widget_scale = (double)gtk_widget_get_scale_factor(GTK_WIDGET(area));
+        const double widget_scale = native_sdk_widget_scale(GTK_WIDGET(area));
         const int exact = device_scale_x == widget_scale && device_scale_y == widget_scale;
         cairo_set_source_surface(cr, surface, 0, 0);
         cairo_pattern_set_filter(cairo_get_source(cr), exact ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
@@ -2214,7 +2234,7 @@ static void native_sdk_emit_window_frame(native_sdk_gtk_host_t *host, native_sdk
     int w = 0, h = 0;
     native_sdk_window_content_size(win, &w, &h);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(win->gtk_window));
-    double scale = surface ? gdk_surface_get_scale_factor(surface) : 1.0;
+    double scale = native_sdk_surface_scale(surface);
     int focused = gtk_window_is_active(win->gtk_window) ? 1 : 0;
     native_sdk_emit(host, (native_sdk_gtk_event_t){
         .kind = NATIVE_SDK_GTK_EVENT_WINDOW_FRAME,
@@ -2236,7 +2256,7 @@ static void native_sdk_emit_resize(native_sdk_gtk_host_t *host, native_sdk_gtk_w
     int w = 0, h = 0;
     native_sdk_window_content_size(win, &w, &h);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(win->gtk_window));
-    double scale = surface ? gdk_surface_get_scale_factor(surface) : 1.0;
+    double scale = native_sdk_surface_scale(surface);
     native_sdk_emit(host, (native_sdk_gtk_event_t){
         .kind = NATIVE_SDK_GTK_EVENT_RESIZE,
         .window_id = win->id,
@@ -2357,7 +2377,7 @@ static gboolean native_sdk_frame_tick(gpointer data) {
         const double w = (double)gtk_widget_get_width(GTK_WIDGET(win->gtk_window));
         const double h = (double)gtk_widget_get_height(GTK_WIDGET(win->gtk_window));
         GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(win->gtk_window));
-        const double scale = surface ? gdk_surface_get_scale_factor(surface) : 1.0;
+        const double scale = native_sdk_surface_scale(surface);
         if (w > 0 && h > 0 && (w != win->emitted_width || h != win->emitted_height || scale != win->emitted_scale)) {
             win->emitted_width = w;
             win->emitted_height = h;
