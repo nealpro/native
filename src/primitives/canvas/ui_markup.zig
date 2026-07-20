@@ -149,6 +149,13 @@ pub const MarkupDocument = struct {
     /// all templates is valid as an import target, but an app view needs
     /// a root, which the engines enforce with a teaching error.
     root: ?MarkupNode = null,
+    /// Total bytes of markup source this document was built from — the
+    /// parsed file, or every resolved file after import resolution. Both
+    /// parsers and both resolvers stamp it, so comptime branch-quota
+    /// scaling (`canonicalizeComptime`) can size its walk in O(1) instead
+    /// of recursing over the tree, which would itself exhaust the caller's
+    /// default quota on large documents.
+    source_bytes: usize = 0,
 
     pub fn templateIndex(self: MarkupDocument, name: []const u8) ?usize {
         for (self.templates, 0..) |template_node, index| {
@@ -235,7 +242,7 @@ pub const Parser = struct {
                 if (imports.items.len == 0 and templates.items.len == 0) {
                     return self.fail(empty_document_message);
                 }
-                return .{ .imports = imports.items, .templates = templates.items, .root = null };
+                return .{ .imports = imports.items, .templates = templates.items, .root = null, .source_bytes = self.source.len };
             }
             const node = try self.parseElement();
             if (node.kind == .import_block) {
@@ -256,7 +263,7 @@ pub const Parser = struct {
             if (self.index < self.source.len) {
                 return self.fail("expected end of file after the root element");
             }
-            return .{ .imports = imports.items, .templates = templates.items, .root = node };
+            return .{ .imports = imports.items, .templates = templates.items, .root = node, .source_bytes = self.source.len };
         }
     }
 
@@ -561,7 +568,7 @@ pub fn parseComptime(comptime source: []const u8) MarkupDocument {
                 if (imports.len == 0 and templates.len == 0) {
                     failComptime(&parser, parser.fail(empty_document_message));
                 }
-                return .{ .imports = imports, .templates = templates, .root = null };
+                return .{ .imports = imports, .templates = templates, .root = null, .source_bytes = source.len };
             }
             const node = parseElementComptime(&parser);
             if (node.kind == .import_block) {
@@ -582,7 +589,7 @@ pub fn parseComptime(comptime source: []const u8) MarkupDocument {
             if (parser.index < parser.source.len) {
                 failComptime(&parser, parser.fail("expected end of file after the root element"));
             }
-            return .{ .imports = imports, .templates = templates, .root = node };
+            return .{ .imports = imports, .templates = templates, .root = node, .source_bytes = source.len };
         }
     }
 }
@@ -980,11 +987,16 @@ fn typedTextSegments(arena: std.mem.Allocator, text: []const u8) error{OutOfMemo
 
 /// Comptime mirror of `canonicalize` for the compiled engine's documents:
 /// same classification, same segment scan, with comptime consts in place
-/// of arena allocations. The branch quota scales with the tree it walks.
+/// of arena allocations. The branch quota scales with the source the
+/// document was parsed from.
 pub fn canonicalizeComptime(comptime document: MarkupDocument) MarkupDocument {
     comptime {
+        // Invariant: a quota argument must never recurse over the tree it
+        // is budgeting — it evaluates under the CALLER's quota, so the
+        // measurement itself would exhaust the default 1000 branches on a
+        // large document. `source_bytes` is stamped at parse time (O(1)).
         @setEvalBranchQuota(comptime_parse_quota_base +
-            (documentByteSize(document) + 1) * comptime_canonicalize_quota_per_byte);
+            (document.source_bytes + 1) * comptime_canonicalize_quota_per_byte);
         var out = document;
         var templates: []const MarkupNode = &.{};
         for (document.templates) |template_node| {
@@ -996,25 +1008,12 @@ pub fn canonicalizeComptime(comptime document: MarkupDocument) MarkupDocument {
     }
 }
 
+/// Tuned against the canonicalize walk's comptime slice concatenation
+/// (`children ++`/`attrs ++` re-copy per element) with wide safety margin.
+/// The scale, `source_bytes`, only grew when it replaced the old measured
+/// tree size (node text/names/attrs): the source carries every one of
+/// those bytes plus all markup syntax, so the constant keeps its headroom.
 const comptime_canonicalize_quota_per_byte = 400;
-
-fn documentByteSize(comptime document: MarkupDocument) usize {
-    comptime {
-        var total: usize = 0;
-        for (document.templates) |template_node| total += nodeByteSize(template_node);
-        if (document.root) |root| total += nodeByteSize(root);
-        return total;
-    }
-}
-
-fn nodeByteSize(comptime node: MarkupNode) usize {
-    comptime {
-        var total: usize = node.text.len + node.name.len;
-        for (node.attrs) |attribute| total += attribute.name.len + attribute.value.len;
-        for (node.children) |child| total += nodeByteSize(child);
-        return total;
-    }
-}
 
 fn canonicalizeNodeComptime(comptime node: MarkupNode) MarkupNode {
     comptime {
@@ -1133,13 +1132,15 @@ pub const known_dismiss_element_names = schema.dismiss_element_names;
 
 pub const on_dismiss_element_message = "on-dismiss is only supported on dismissible surfaces (dialog, drawer, sheet, dropdown-menu) - Escape and click-outside dismiss those, and the Msg lets the model own the close (clear the open flag in update)";
 
-/// Elements that may float as anchored surfaces. dropdown-menu is the
-/// markup channel; popover/menu-surface stay Zig views (documented
-/// exclusions) and dialogs/drawers/sheets place themselves.
+/// Elements that may float as anchored surfaces. dropdown-menu and
+/// tooltip are the markup channels; popover/menu-surface stay Zig views
+/// (documented exclusions) and dialogs/drawers/sheets place themselves.
+/// An anchored tooltip's visibility is RUNTIME-owned (hover intent on
+/// its trigger), unlike the model-owned dropdown.
 /// Registry-derived from the `anchorable` element predicate.
 pub const known_anchor_element_names = schema.anchor_element_names;
 
-pub const anchor_element_message = "anchor is only supported on dropdown-menu - it floats the surface against its PARENT's frame (put the dropdown beside its trigger inside a stack); dialogs, drawers, and sheets place themselves";
+pub const anchor_element_message = "anchor is only supported on dropdown-menu and tooltip - it floats the surface against its PARENT's frame (put the dropdown or tooltip beside its trigger inside a stack); dialogs, drawers, and sheets place themselves";
 pub const anchor_value_message = "anchor takes a literal placement: below or above (either side flips automatically when the surface does not fit and the other side has more room)";
 pub const anchor_alignment_value_message = "anchor-alignment takes a literal alignment: start, end, or stretch (stretch also widens the surface to at least the anchor's width)";
 pub const anchor_offset_value_message = "anchor-offset takes a literal number: the gap in points between the anchor edge and the surface";
@@ -1241,8 +1242,18 @@ pub const resize_origin_element_message = "resize-origin is only supported on sp
 
 pub const resize_origin_dependent_attr_message = "resize-origin needs a nonzero resize-duration on the same split - without a duration a mount lands on its value and the origin is silently inert";
 
-pub const avatar_image_message = "image takes one {binding} to a u64 ImageId the app registered at runtime (fx.registerImageBytes) - runtime image ids are model data, not markup literals; 0 renders the initials fallback";
-pub const avatar_image_element_message = "image is only supported on avatar - the other image-bearing widgets (image, icon-button) stay Zig views (ui.image with ElementOptions.image)";
+pub const tooltip_delay_element_message = "tooltip-delay is only supported on tooltip - it sets the hover-intent show delay (milliseconds; 0 shows the instant the trigger is hovered) the runtime waits before showing an ANCHORED tooltip; anywhere else it would be silently inert";
+
+pub const tooltip_delay_dependent_attr_message = "tooltip-delay needs anchor on the same tooltip - only an anchored tooltip is hover-shown by the runtime (a static tooltip paints whenever the view renders it), so without anchor the delay is silently inert";
+
+pub const image_binding_message = "image takes one {binding} to a u64 ImageId the app registered at runtime (Cmd.imageLoad, fx.loadImage, fx.registerImageBytes) - runtime image ids are model data, not markup literals; 0 renders nothing (an avatar falls back to its initials)";
+pub const image_binding_element_message = "image is only supported on avatar and image - the remaining image-bearing widget (icon-button) stays a Zig view (ElementOptions.image)";
+pub const image_missing_image_message = "image requires image={binding} naming the u64 ImageId the app registered at runtime - without one the leaf can never draw anything (dead markup, same policy as icon without name)";
+pub const image_children_message = "image is a leaf - it takes no children";
+
+pub const media_surface_surface_message = "surface takes one {binding} to the u64 surface id a producer targets (runtime.acquireMediaSurfaceProducer) - surface ids are model data, not markup literals; 0 leaves the surface unbound and it draws nothing";
+pub const media_surface_surface_element_message = "surface is only supported on media-surface - it names the producer rendezvous of the media surface's texture channel; anywhere else it would be silently inert";
+pub const media_surface_missing_surface_message = "media-surface requires surface={binding} naming the u64 surface id its producer targets - without one the surface can never show anything (dead markup, same policy as icon without name)";
 
 /// The built-in vector icon vocabulary behind `<icon name="..."/>`.
 /// Registry section mirroring `canvas.icons.known_icon_names` (the
@@ -1666,7 +1677,7 @@ fn trimBlank(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t\r\n");
 }
 
-pub const font_coverage_message = "this text contains a character outside the bundled font's coverage - it renders as a tofu box on the reference/screenshot and mobile paths; use a vector icon (<icon name=\"...\"/> or the icon attribute) or plain words";
+pub const font_coverage_message = "this text contains a character outside the bundled font's coverage - it renders as a tofu box on the reference/screenshot and mobile paths; register a font that covers it (UiApp Options.fonts) and bind the text from the model, use a vector icon (<icon name=\"...\"/> or the icon attribute), or plain words";
 
 pub const UncoveredCodepoint = struct {
     /// Byte offset of the codepoint within the scanned literal.
@@ -2922,6 +2933,21 @@ fn validateNode(document: MarkupDocument, node: MarkupNode, parent_element: ?[]c
                 if (node.attr("name") == null) return errorAt(node, icon_missing_name_message);
                 if (node.children.len > 0) return errorAt(node.children[0], icon_children_message);
             }
+            if (std.mem.eql(u8, node.name, "media-surface")) {
+                // A media surface without a producer rendezvous can never
+                // show anything: statically dead markup, refused with a
+                // teaching (the icon-without-name policy).
+                if (node.attr("surface") == null) return errorAt(node, media_surface_missing_surface_message);
+            }
+            if (std.mem.eql(u8, node.name, "image")) {
+                // An image leaf without its id binding can never draw:
+                // the same dead-markup policy as media-surface.
+                if (node.attr("image") == null) return errorAt(node, image_missing_image_message);
+                // A leaf like icon: widget layout gives an image no
+                // child slots, so any nested content would silently
+                // vanish - rejected instead (icon's policy exactly).
+                if (node.children.len > 0) return errorAt(node.children[0], image_children_message);
+            }
             if (std.mem.eql(u8, node.name, "split")) {
                 // Exactly two pane children, statically: the divider sits
                 // between fixed panes, so conditional/repeated content
@@ -3046,14 +3072,30 @@ fn validateNode(document: MarkupDocument, node: MarkupNode, parent_element: ?[]c
                     continue;
                 }
                 if (std.mem.eql(u8, attribute.name, "image")) {
-                    // Runtime image binding, avatar-scoped: ids are model
-                    // data the app registered, never markup literals.
-                    if (!std.mem.eql(u8, node.name, "avatar")) {
-                        return attrError(node, attribute, avatar_image_element_message);
+                    // Runtime image binding, scoped to the two widgets
+                    // drawing a registered ImageId (avatar's fallback
+                    // circle and the image leaf): ids are model data
+                    // the app registered, never markup literals.
+                    if (!std.mem.eql(u8, node.name, "avatar") and !std.mem.eql(u8, node.name, "image")) {
+                        return attrError(node, attribute, image_binding_element_message);
                     }
                     const expression = parseAttrExpression(attribute.value);
                     if (expression == null or expression.? != .binding) {
-                        return attrError(node, attribute, avatar_image_message);
+                        return attrError(node, attribute, image_binding_message);
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, attribute.name, "surface")) {
+                    // The media-surface producer rendezvous, media-surface
+                    // scoped: surface ids are model data a producer
+                    // targets, never markup literals (the runtime-image-id
+                    // grammar exactly).
+                    if (!std.mem.eql(u8, node.name, "media-surface")) {
+                        return attrError(node, attribute, media_surface_surface_element_message);
+                    }
+                    const expression = parseAttrExpression(attribute.value);
+                    if (expression == null or expression.? != .binding) {
+                        return attrError(node, attribute, media_surface_surface_message);
                     }
                     continue;
                 }
@@ -3209,6 +3251,23 @@ fn validateNode(document: MarkupDocument, node: MarkupNode, parent_element: ?[]c
                                 return attrError(node, attribute, resize_origin_dependent_attr_message);
                             }
                         }
+                    }
+                }
+                if (std.mem.eql(u8, attribute.name, "tooltip-delay")) {
+                    // Hover intent exists only where the runtime owns
+                    // visibility: anywhere but a tooltip the delay is
+                    // silently inert (same policy as resize-duration
+                    // off split).
+                    if (!std.mem.eql(u8, node.name, "tooltip")) {
+                        return attrError(node, attribute, tooltip_delay_element_message);
+                    }
+                    // The delay shapes a hover-show that exists only on
+                    // an ANCHORED tooltip: a static tooltip paints
+                    // whenever the view renders it, so a delay beside
+                    // no anchor is silently inert — a teaching error
+                    // (the anchor-alignment-without-anchor policy).
+                    if (node.attr("anchor") == null) {
+                        return attrError(node, attribute, tooltip_delay_dependent_attr_message);
                     }
                 }
                 if (std.mem.eql(u8, attribute.name, "size")) {
@@ -3467,7 +3526,7 @@ pub fn resolveImports(
         .diagnostic = diagnostic,
     };
     const root = try resolver.visit(root_name, root_source, 0);
-    return .{ .imports = &.{}, .templates = resolver.templates.items, .root = root };
+    return .{ .imports = &.{}, .templates = resolver.templates.items, .root = root, .source_bytes = resolver.source_bytes };
 }
 
 const ImportResolver = struct {
@@ -3482,12 +3541,17 @@ const ImportResolver = struct {
     /// The in-progress import chain, for cycle reporting.
     chain: [max_import_depth][]const u8 = undefined,
     file_count: usize = 0,
+    /// Sum of every resolved file's source length — stamped onto the
+    /// merged document as `source_bytes`, so it covers the whole tree the
+    /// canonicalize walk will visit, imported templates included.
+    source_bytes: usize = 0,
 
     /// Parse one file, resolve its imports depth-first, splice its
     /// templates, and return its stamped view root (null for a component
     /// file). Only the root file (depth 0) may have a view root.
     fn visit(self: *ImportResolver, path: []const u8, source: []const u8, depth: usize) ResolveError!?MarkupNode {
         self.chain[depth] = path;
+        self.source_bytes += source.len;
         var parser = Parser.init(self.arena, source);
         const document = parser.parse() catch |err| {
             if (err == error.MarkupSyntax) {
@@ -3682,6 +3746,10 @@ fn dirnamePath(path: []const u8) []const u8 {
 /// would report, prefixed with the offending file.
 pub fn resolveImportsComptime(comptime root_name: []const u8, comptime sources: []const SourceFile) MarkupDocument {
     comptime {
+        // The summing loop runs under the CALLER's quota (a quota argument
+        // must never walk anything unbounded first), so budget it from the
+        // O(1) set length before deriving the byte-scaled quota from it.
+        @setEvalBranchQuota(comptime_parse_quota_base + sources.len * 100);
         var total_len: usize = 0;
         for (sources) |file| total_len += file.source.len;
         @setEvalBranchQuota(comptime_parse_quota_base + total_len * comptime_parse_quota_per_byte + (sources.len + 1) * 50_000);
@@ -3691,7 +3759,10 @@ pub fn resolveImportsComptime(comptime root_name: []const u8, comptime sources: 
         var templates: []const MarkupNode = &.{};
         var visited: []const []const u8 = &.{};
         const root = visitComptime(root_name, root_source, sources, dirnamePath(root_name), &templates, &visited, &.{});
-        return .{ .imports = &.{}, .templates = templates, .root = root };
+        // `total_len` covers the whole embedded set — a superset of the
+        // files resolution actually visited — so the canonicalize walk
+        // over the merged tree (imported templates included) is budgeted.
+        return .{ .imports = &.{}, .templates = templates, .root = root, .source_bytes = total_len };
     }
 }
 

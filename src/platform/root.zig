@@ -61,6 +61,7 @@ pub const max_gpu_surface_packet_json_bytes = types.max_gpu_surface_packet_json_
 pub const max_gpu_surface_packet_binary_bytes = types.max_gpu_surface_packet_binary_bytes;
 pub const max_gpu_present_fallback_detail_bytes = types.max_gpu_present_fallback_detail_bytes;
 pub const max_gpu_surface_image_pixel_bytes = types.max_gpu_surface_image_pixel_bytes;
+pub const max_gpu_surface_media_image_pixel_bytes = types.max_gpu_surface_media_image_pixel_bytes;
 pub const max_gpu_surface_font_bytes = types.max_gpu_surface_font_bytes;
 pub const ShortcutModifiers = types.ShortcutModifiers;
 pub const Shortcut = types.Shortcut;
@@ -77,6 +78,7 @@ pub const WindowChrome = types.WindowChrome;
 pub const FormFactor = types.FormFactor;
 pub const WindowDragRegion = types.WindowDragRegion;
 pub const WindowShowMode = types.WindowShowMode;
+pub const WindowClosePolicy = types.WindowClosePolicy;
 pub const WindowOptions = types.WindowOptions;
 pub const WindowState = types.WindowState;
 pub const WindowInfo = types.WindowInfo;
@@ -139,6 +141,8 @@ pub const GpuSurfaceFrameEvent = types.GpuSurfaceFrameEvent;
 pub const GpuSurfaceResizeEvent = types.GpuSurfaceResizeEvent;
 pub const GpuSurfaceInputKind = types.GpuSurfaceInputKind;
 pub const GpuSurfaceInputEvent = types.GpuSurfaceInputEvent;
+pub const PinchPhase = types.PinchPhase;
+pub const PinchEvent = types.PinchEvent;
 pub const max_gpu_surface_scroll_drivers = types.max_gpu_surface_scroll_drivers;
 pub const GpuSurfaceScrollDriver = types.GpuSurfaceScrollDriver;
 pub const GpuSurfaceScrollDriverEvent = types.GpuSurfaceScrollDriverEvent;
@@ -174,6 +178,38 @@ pub const NullTimer = null_backend.NullTimer;
 pub const macos = @import("macos/root.zig");
 pub const linux = @import("linux/root.zig");
 pub const windows = @import("windows/root.zig");
+
+/// Install the host image codec for a headless session replay over the
+/// null platform. Replay decode serves JOURNALED bytes only — the
+/// network and the filesystem stay absent — but those bytes must decode
+/// through the SAME codec the recording host used, or replayed loads
+/// drop their pixels and replayed screenshots lose images. Every
+/// desktop host's codec is a context-free bytes-to-pixels call
+/// (CGImageSource / gdk-pixbuf / WIC), so a headless replay serves it
+/// with no window and no run loop. `platform_name` is the build's
+/// platform selection (the app runner's `build_options.platform`,
+/// comptime — arms for other platforms are never analyzed, so the
+/// codec-less test tier links without the host shims). A build with no
+/// host codec ("null") falls back to the null platform's strict
+/// test-PNG decoder — honest but narrow: only the canvas PNG writer's
+/// subset decodes there, and any other recorded format drops its pixels
+/// with the replay diagnostic while the Msg stream still replays
+/// verbatim.
+pub fn installHeadlessImageCodec(
+    comptime platform_name: []const u8,
+    headless_host: *NullPlatform,
+    services: *PlatformServices,
+) void {
+    if (comptime std.mem.eql(u8, platform_name, "macos")) {
+        macos.installHeadlessImageCodec(services);
+    } else if (comptime std.mem.eql(u8, platform_name, "linux")) {
+        linux.installHeadlessImageCodec(services);
+    } else if (comptime std.mem.eql(u8, platform_name, "windows")) {
+        windows.installHeadlessImageCodec(services);
+    } else {
+        headless_host.image_decode = true;
+    }
+}
 
 test {
     std.testing.refAllDecls(@This());

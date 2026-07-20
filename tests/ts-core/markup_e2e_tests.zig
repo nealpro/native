@@ -174,6 +174,29 @@ const Harness = struct {
         return node.frame.normalized().center();
     }
 
+    fn pointerMove(self: *Harness, point: geometry.PointF, timestamp_ns: u64) !void {
+        try self.harness.runtime.dispatchPlatformEvent(self.app, .{ .gpu_surface_input = .{
+            .window_id = 1,
+            .label = canvas_label,
+            .kind = .pointer_move,
+            .timestamp_ns = timestamp_ns,
+            .x = point.x,
+            .y = point.y,
+        } });
+    }
+
+    /// Present one frame on an explicit RECORDED timestamp — the clock
+    /// the tooltip hover-intent delay (and every tween) steps on.
+    fn frameAt(self: *Harness, frame_index: u64, timestamp_ns: u64) !void {
+        try self.harness.runtime.dispatchPlatformEvent(self.app, .{ .gpu_surface_frame = .{
+            .label = canvas_label,
+            .size = geometry.SizeF.init(480, 360),
+            .scale_factor = 1,
+            .frame_index = frame_index,
+            .timestamp_ns = timestamp_ns,
+        } });
+    }
+
     fn pointerClick(self: *Harness, point: geometry.PointF, timestamp_ns: u64) !void {
         try self.harness.runtime.dispatchPlatformEvent(self.app, .{ .gpu_surface_input = .{
             .window_id = 1,
@@ -195,6 +218,14 @@ const Harness = struct {
         } });
     }
 };
+
+fn findKindIn(widget: canvas.Widget, kind: canvas.WidgetKind) ?canvas.Widget {
+    if (widget.kind == kind) return widget;
+    for (widget.children) |child| {
+        if (findKindIn(child, kind)) |found| return found;
+    }
+    return null;
+}
 
 fn findKindText(widget: canvas.Widget, kind: canvas.WidgetKind, text: []const u8) ?canvas.ObjectId {
     if (widget.kind == kind and std.mem.eql(u8, widget.text, text)) return widget.id;
@@ -223,6 +254,12 @@ test "markup binds the transpiled model: lists, optionals, enums, and the TS fie
     // `{nextId}` — markup binds the model's field names exactly as the
     // TS source wrote them.
     try std.testing.expect(h.hasText("ready filter all next 1"));
+
+    // The media surface declared in TS markup reaches the retained tree
+    // bound to the model's surface id — the element is fully declarable
+    // from the TS tier (producers stay Zig-tier extensions).
+    const surface_widget = findKindIn(h.app_state.tree.?.root, .media_surface).?;
+    try std.testing.expectEqual(@as(canvas.ImageId, 5), surface_widget.image_id);
     try std.testing.expect(h.hasText("done 0"));
     try std.testing.expect(h.hasText("no tasks"));
     try std.testing.expect(!h.hasText("picked"));
@@ -279,8 +316,12 @@ test "the runtime markup interpreter builds the emitted model exactly like the c
         .stampMs = -1,
         .draft = "",
         .canvasWidth = 0,
+        .zoom = 1,
+        .zoomWindowId = 0,
+        .zoomFromBoard = false,
         .dark = false,
         .chromeTop = 0,
+        .previewSurface = 5,
     };
 
     const BoardUi = canvas.Ui(board.Msg);
@@ -455,6 +496,61 @@ test "the wiring channels drive the core: frame, key, appearance, and chrome" {
     } });
     try std.testing.expect(Bridge.model().filter == .open);
     try std.testing.expect(h.hasText("filter open"));
+
+    // pinchMsg: the trackpad pinch channel — the phase alias matches by
+    // member name, begin/end gate to null in the core, and each change
+    // compounds the zoom by (1 + delta): two +25% deltas land on the
+    // PRODUCT 1.5625, never a sum's 1.45. The source identity
+    // (windowId/label) rides the record into the core: this single-view
+    // fixture pins that the emitted core hears WHICH window and view
+    // the gesture happened on.
+    try std.testing.expectEqual(@as(f64, 1), Bridge.model().zoom);
+    try std.testing.expectEqual(@as(f64, 0), Bridge.model().zoomWindowId);
+    try std.testing.expect(!Bridge.model().zoomFromBoard);
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .gpu_surface_input = .{
+        .window_id = 1,
+        .label = canvas_label,
+        .kind = .pinch_begin,
+        .x = 120,
+        .y = 80,
+    } });
+    try std.testing.expectEqual(@as(f64, 1), Bridge.model().zoom);
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .gpu_surface_input = .{
+        .window_id = 1,
+        .label = canvas_label,
+        .kind = .pinch_change,
+        .x = 120,
+        .y = 80,
+        .scale = 0.25,
+    } });
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .gpu_surface_input = .{
+        .window_id = 1,
+        .label = canvas_label,
+        .kind = .pinch_change,
+        .x = 120,
+        .y = 80,
+        .scale = 0.25,
+    } });
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .gpu_surface_input = .{
+        .window_id = 1,
+        .label = canvas_label,
+        .kind = .pinch_end,
+        .x = 120,
+        .y = 80,
+    } });
+    try std.testing.expectEqual(@as(f64, 1.5625), Bridge.model().zoom);
+    // The core saw the source identity: window 1, this fixture's view
+    // label (the core compares `pinch.label === "ts-markup-canvas"`).
+    try std.testing.expectEqual(@as(f64, 1), Bridge.model().zoomWindowId);
+    try std.testing.expect(Bridge.model().zoomFromBoard);
+
+    // The automation pinch verb dispatches the same real events into the
+    // transpiled core: one gesture whose single change carries scale - 1
+    // (the verb's <scale> is the FINAL multiplicative zoom).
+    var pinch_buffer: [96]u8 = undefined;
+    const pinch = try std.fmt.bufPrint(&pinch_buffer, "widget-pinch {s} 2", .{canvas_label});
+    try h.harness.runtime.dispatchAutomationCommand(h.app, pinch);
+    try std.testing.expectEqual(@as(f64, 3.125), Bridge.model().zoom);
 }
 
 test "boot images register and launch env overrides dispatch at install" {
@@ -691,6 +787,87 @@ test "a recorded markup session replays byte-identically with verified fingerpri
     try std.testing.expectEqual(@as(u64, 1), report.effects_fed);
     try std.testing.expectEqualDeep(recorded.snapshot, BoardSnapshot.take());
     try std.testing.expectEqual(recorded.fingerprint, harness.runtime.sessionStateFingerprint());
+}
+
+/// Record the tooltip hover-dwell session: raw pointer hovers with
+/// test-fixed timestamps arm the Add button's anchored tooltip
+/// (tooltip-delay="200" in the fixture markup), explicit frame events
+/// on the recorded clock carry the dwell past the deadline (show),
+/// and a final hover off the trigger hides it — every transition on
+/// journaled time, so two recordings are byte-identical.
+fn recordTooltipDwellSession(buffer: *JournalBuffer) !u64 {
+    const recorder = try std.heap.page_allocator.create(runtime_ns.SessionRecorder);
+    defer std.heap.page_allocator.destroy(recorder);
+    recorder.* = runtime_ns.SessionRecorder.init(buffer.sink());
+    recorder.begin(.{ .platform_name = "test", .app_name = "ts-markup-e2e", .window_width = 480, .window_height = 360 });
+
+    const h = try Harness.createRecorded(recorder);
+    defer h.destroy();
+
+    const add_button = h.findId(.button, "Add").?;
+    const tooltip_id = h.findId(.tooltip, "Add a task").?;
+    const view = &h.harness.runtime.views[try h.viewIndex()];
+
+    // The anchored tooltip adopts hidden; hovering the trigger arms the
+    // 200ms declared delay without painting anything.
+    try h.pointerMove(try h.aim(add_button), 10_000_000);
+    try std.testing.expectEqual(tooltip_id, view.canvas_tooltip_armed_id);
+    try h.frameAt(2, 60_000_000);
+    try std.testing.expectEqual(@as(canvas.ObjectId, 0), view.canvas_tooltip_shown_id);
+
+    // The first frame at/past the deadline (10ms + 200ms) shows the
+    // tooltip — a deterministic frame on the recorded clock.
+    try h.frameAt(3, 215_000_000);
+    try std.testing.expectEqual(tooltip_id, view.canvas_tooltip_shown_id);
+
+    // Leaving the trigger hides it; the hide frame is recorded too.
+    try h.pointerMove(.{ .x = 4, .y = 350 }, 260_000_000);
+    try std.testing.expectEqual(@as(canvas.ObjectId, 0), view.canvas_tooltip_shown_id);
+    try h.frameAt(4, 280_000_000);
+
+    recorder.finish();
+    try std.testing.expect(!recorder.failed);
+    return h.harness.runtime.sessionStateFingerprint();
+}
+
+test "a recorded tooltip hover dwell replays its show and hide frames byte-identically" {
+    const buffer = try std.heap.page_allocator.create(JournalBuffer);
+    defer std.heap.page_allocator.destroy(buffer);
+    buffer.len = 0;
+    const fingerprint = try recordTooltipDwellSession(buffer);
+
+    // Determinism pin: the same driven dwell records byte-identical
+    // journal bytes — hover timestamps, the show frame, the hide frame,
+    // and every per-frame fingerprint checkpoint included.
+    const second = try std.heap.page_allocator.create(JournalBuffer);
+    defer std.heap.page_allocator.destroy(second);
+    second.len = 0;
+    const fingerprint_again = try recordTooltipDwellSession(second);
+    try std.testing.expectEqual(fingerprint, fingerprint_again);
+    try std.testing.expectEqualSlices(u8, buffer.journalBytes(), second.journalBytes());
+
+    // Replay into a fresh app: the journaled hovers re-arm the intent
+    // machine, the journaled frame timestamps re-fire the delay, and the
+    // per-frame fingerprint checkpoints verify the tooltip's show and
+    // hide frames — on the recorded clock, never a wall clock.
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{
+        .size = geometry.SizeF.init(480, 360),
+    });
+    defer harness.destroy(std.testing.allocator);
+    harness.null_platform.gpu_surfaces = true;
+    const app_state = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(app_state);
+    app_state.* = Adapter.init(std.heap.page_allocator, .{}, boardOptions());
+    defer app_state.deinit();
+
+    const report = try runtime_ns.replaySession(&harness.runtime, app_state.app(), buffer.journalBytes(), .{
+        .verify = true,
+        .require_same_platform = false,
+    });
+    try std.testing.expect(report.ok());
+    try std.testing.expect(report.events_replayed > 0);
+    try std.testing.expect(report.checkpoints_verified > 0);
+    try std.testing.expectEqual(fingerprint, harness.runtime.sessionStateFingerprint());
 }
 
 // ------------------------------------------------- two live cores

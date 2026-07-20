@@ -133,6 +133,21 @@ pub const WidgetKind = enum {
     /// never double-draw. Not a hit target itself: the textarea fills the
     /// group's body, so a click "in the field" IS a click in the textarea.
     input_group,
+    /// The media surface leaf: composites a texture PRODUCED OUTSIDE the
+    /// widget tree (a video decoder, a camera pipeline, an external
+    /// renderer) into the layout like any widget — clipped, z-ordered,
+    /// transformed. `image_id` carries the SURFACE id the producer
+    /// targets (`Runtime.acquireMediaSurfaceProducer`), a model-owned
+    /// u64 in the ImageId value space; 0 is the unbound sentinel, and
+    /// usable ids are nonzero values below the reserved namespace bit
+    /// (`media_surface_image_id_bit`, refused at acquire).
+    /// Display-only like `image` and `chart`: not a hit target, presses
+    /// fall through to the nearest pressable ancestor. Texture CONTENTS
+    /// are presentation chrome — the deterministic reference renderer
+    /// draws the surface's id-derived placeholder instead (see
+    /// `ReferenceImage.presentation_only`), so goldens and session
+    /// fingerprints never depend on producer output.
+    media_surface,
 };
 
 /// STABLE code for a widget kind: assigned at birth, never reused or
@@ -210,6 +225,7 @@ pub fn widgetKindCode(kind: WidgetKind) u16 {
         .split_divider => 58,
         .tree => 59,
         .input_group => 60,
+        .media_surface => 61,
     };
 }
 
@@ -841,6 +857,18 @@ pub const Widget = struct {
     /// origin: mounts land at their value, exactly as before. Ignored
     /// on splits that already have a retained fraction.
     resize_origin: f32 = -1,
+    /// Hover-intent show delay for an ANCHORED `.tooltip` widget
+    /// (`tooltip_delay:` in the builder, `tooltip-delay=` in markup),
+    /// in milliseconds. An anchored tooltip is runtime-owned hover
+    /// chrome: it stays hidden until its trigger (the anchor parent's
+    /// subtree) has been hovered this long on the recorded frame
+    /// clock, shows while the hover holds, and hides when the pointer
+    /// leaves — the model never hears hover. 0 shows the instant the
+    /// trigger is hovered. Negative (the default) follows the token
+    /// default (`ControlMetricTokens.tooltip_show_delay_ms`). Ignored
+    /// on every other kind, and on tooltips without an anchor (those
+    /// stay static leaves that paint whenever the view renders them).
+    tooltip_delay_ms: i32 = -1,
     /// Window-drag surface (`window-drag="true"` / `.window_drag`): a
     /// pointer press that lands here — or falls through plain text /
     /// icons / decorations onto it — moves the WINDOW instead of

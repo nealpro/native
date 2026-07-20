@@ -16,7 +16,6 @@ const AutomationProvenanceTarget = automation_commands.AutomationProvenanceTarge
 const AutomationWidgetWheel = automation_commands.AutomationWidgetWheel;
 const AutomationWidgetKey = automation_commands.AutomationWidgetKey;
 const AutomationWidgetPointerDrag = automation_commands.AutomationWidgetPointerDrag;
-const automationWidgetActionSupported = automation_commands.automationWidgetActionSupported;
 const parseAutomationTextSelection = automation_commands.parseAutomationTextSelection;
 const parseAutomationDragDelta = automation_commands.parseAutomationDragDelta;
 const parseAutomationDropPaths = automation_commands.parseAutomationDropPaths;
@@ -27,24 +26,40 @@ const validateViewLabel = validation.validateViewLabel;
 
 pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
     return struct {
+        /// The automation `widget_action` command surface delegates to
+        /// the accessibility dispatch rather than switching over the
+        /// verbs itself: one choke point performs the verb AND stages
+        /// the outer-wins `widget_accessibility_action` journal record,
+        /// so a recorded session replays the verb — focus included —
+        /// instead of replaying its untargeted synthesized children
+        /// against whatever focus the session happened to hold.
         pub fn dispatchAutomationWidgetAction(self: *Runtime, app: runtime_api.App(Runtime), action: AutomationWidgetAction) anyerror!void {
-            const view_index = try automationWidgetActionViewIndex(self, action);
-            switch (action.action) {
-                .focus => try focusAutomationCanvasWidget(self, view_index, action.id),
-                .press => try dispatchAutomationWidgetKey(self, app, view_index, action.id, "enter"),
-                .toggle => try dispatchAutomationWidgetKey(self, app, view_index, action.id, "space"),
-                .increment => try dispatchAutomationWidgetKey(self, app, view_index, action.id, self.views[view_index].canvasWidgetStepKey(action.id, .increment)),
-                .decrement => try dispatchAutomationWidgetKey(self, app, view_index, action.id, self.views[view_index].canvasWidgetStepKey(action.id, .decrement)),
-                .set_text => try setAutomationCanvasWidgetText(self, app, view_index, action.id, action.value),
-                .set_selection => try editAutomationCanvasWidgetText(self, view_index, action.id, .{ .set_selection = try parseAutomationTextSelection(action.value) }),
-                .set_composition => try editAutomationCanvasWidgetText(self, view_index, action.id, .{ .set_composition = .{ .text = action.value } }),
-                .commit_composition => try editAutomationCanvasWidgetText(self, view_index, action.id, .commit_composition),
-                .cancel_composition => try editAutomationCanvasWidgetText(self, view_index, action.id, .cancel_composition),
-                .select => try selectAutomationCanvasWidget(self, view_index, action.id),
-                .drag => try dispatchAutomationCanvasWidgetDrag(self, app, view_index, action.id, action.value),
-                .drop_files => try dispatchAutomationCanvasWidgetFileDrop(self, app, view_index, action.id, action.value),
-                .dismiss => try dismissAutomationCanvasWidget(self, app, view_index, action.id),
-            }
+            const view_index = try automationGpuSurfaceViewIndexByLabel(self, action.view_label);
+            _ = try self.dispatchCanvasWidgetAccessibilityAction(app, self.views[view_index].window_id, self.views[view_index].label, .{
+                .id = action.id,
+                .action = canvasWidgetActionKindFromAutomation(action.action),
+                .text = action.value,
+                .selection = if (action.action == .set_selection) try parseAutomationTextSelection(action.value) else null,
+            });
+        }
+
+        fn canvasWidgetActionKindFromAutomation(kind: automation_commands.AutomationWidgetActionKind) runtime_api.CanvasWidgetAccessibilityActionKind {
+            return switch (kind) {
+                .focus => .focus,
+                .press => .press,
+                .toggle => .toggle,
+                .increment => .increment,
+                .decrement => .decrement,
+                .set_text => .set_text,
+                .set_selection => .set_selection,
+                .set_composition => .set_composition,
+                .commit_composition => .commit_composition,
+                .cancel_composition => .cancel_composition,
+                .select => .select,
+                .drag => .drag,
+                .drop_files => .drop_files,
+                .dismiss => .dismiss,
+            };
         }
 
         pub fn dispatchAutomationWidgetClick(self: *Runtime, app: runtime_api.App(Runtime), target: AutomationWidgetTarget) anyerror!void {
@@ -269,6 +284,70 @@ pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
             } });
         }
 
+        /// Drive a trackpad pinch through the real platform-event path:
+        /// `pinch_begin`, one `pinch_change` carrying `scale - 1` (so
+        /// the cumulative product of `1 + delta` lands exactly on the
+        /// commanded scale — the gesture's FINAL multiplicative zoom),
+        /// and `pinch_end`, all at the same anchor point. A scale so
+        /// small its f32 delta rounds to -1 (factor 0 on the wire) is
+        /// refused as `PinchScaleBelowWireMinimum` — see the guard
+        /// below for the named minimum.
+        /// Plain input synthesis, the `widget-key` discipline: every
+        /// event journals as itself and replays through the same
+        /// dispatch — no accessibility-action record, because pinch is
+        /// not a widget verb (it never routes into the widget tree; the
+        /// app hears it through the pinch channel).
+        pub fn dispatchAutomationWidgetPinch(self: *Runtime, app: runtime_api.App(Runtime), pinch: automation_commands.AutomationWidgetPinch) anyerror!void {
+            const view_index = try automationGpuSurfaceViewIndexByLabel(self, pinch.view_label);
+            const window_id = self.views[view_index].window_id;
+            const label = self.views[view_index].label;
+            const point = pinch.point orelse geometry.PointF.init(
+                self.views[view_index].gpu_size.width / 2,
+                self.views[view_index].gpu_size.height / 2,
+            );
+            // The wire delta is `scale - 1` in f32, and f32 rounding can
+            // betray the parser's `scale > 0` guard: any scale at or
+            // below 2^-25 rounds the difference to exactly -1
+            // (ties-to-even at the halfway point), which would put the
+            // factor `1 + delta = 0` on the wire — a zoom through zero
+            // scale, which no gesture can perform and no downstream
+            // product can recover from. The invariant is the WIRE's
+            // (every emitted factor stays > 0), so validate the computed
+            // delta, not the input; the minimum accepted scale is the
+            // smallest f32 above 2^-25 (~2.9802326e-8), whose delta
+            // rounds to -1 + 2^-24 — the smallest positive factor the
+            // wire can carry. Refused before anything dispatches, so no
+            // partial gesture reaches the journal.
+            const delta = pinch.scale - 1;
+            if (1 + delta <= 0) return error.PinchScaleBelowWireMinimum;
+            const timestamp_ns = automationInputTimestampNs();
+            try self.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+                .window_id = window_id,
+                .label = label,
+                .kind = .pinch_begin,
+                .timestamp_ns = timestamp_ns,
+                .x = point.x,
+                .y = point.y,
+            } });
+            try self.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+                .window_id = window_id,
+                .label = label,
+                .kind = .pinch_change,
+                .timestamp_ns = timestamp_ns,
+                .x = point.x,
+                .y = point.y,
+                .scale = delta,
+            } });
+            try self.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+                .window_id = window_id,
+                .label = label,
+                .kind = .pinch_end,
+                .timestamp_ns = timestamp_ns,
+                .x = point.x,
+                .y = point.y,
+            } });
+        }
+
         pub fn dispatchAutomationWidgetPointerDrag(self: *Runtime, app: runtime_api.App(Runtime), drag: AutomationWidgetPointerDrag) anyerror!void {
             const view_index = try automationWidgetTargetViewIndex(self, drag.target);
             const layout = self.views[view_index].widgetLayoutTree();
@@ -349,6 +428,17 @@ pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
                 const previous_state = self.views[view_index].canvasWidgetRenderState();
                 self.views[view_index].canvas_widget_focused_id = target.id;
                 self.views[view_index].canvas_widget_focus_visible_id = focus_visible_id;
+                // Pointer-contract provenance: a programmatic ring
+                // (editables only) never carries the keyboard's
+                // standing reveal intent into a layout adoption.
+                self.views[view_index].canvas_widget_focus_visible_keyboard = false;
+                // The pointer contract extends to tooltips: this move
+                // hides a focus-owned tooltip and reveals nothing (see
+                // updateCanvasTooltipIntentForProgrammaticFocusMove).
+                // Inside the changed-guard on purpose — re-focusing the
+                // widget whose focus-shown tooltip is up with the ring
+                // intact is not a move, and leaves it alone.
+                try CanvasWidgetEventMethods().updateCanvasTooltipIntentForProgrammaticFocusMove(self, view_index);
                 // A focus change repaints; record the automation input so
                 // the completing frame publishes (same contract as select
                 // and text edits). Callers that dispatch a follow-up input
@@ -367,12 +457,18 @@ pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
             // the way a Tab-then-key would: escalate exactly this target
             // kind to the ring register before dispatching. Every other
             // kind keeps the quiet programmatic focus it always had.
+            // The escalation deliberately skips the tooltip machine —
+            // it is still programmatic focus (no reveal), and the focus
+            // MOVE above already hid any focus-owned tooltip.
             if (self.views[view_index].canvasWidgetNodeIndexById(id)) |node_index| {
                 const widget = self.views[view_index].widget_layout_nodes[node_index].widget;
                 const plain_list_row = widget.kind == .list_item and widget.semantics.role != .treeitem;
                 if (plain_list_row and self.views[view_index].canvas_widget_focus_visible_id != id) {
                     const previous_state = self.views[view_index].canvasWidgetRenderState();
                     self.views[view_index].canvas_widget_focus_visible_id = id;
+                    // Still programmatic (no reveal — see the comment
+                    // above), so no keyboard provenance either.
+                    self.views[view_index].canvas_widget_focus_visible_keyboard = false;
                     try CanvasWidgetEventMethods().invalidateForCanvasWidgetRenderStateChange(self, view_index, previous_state, self.views[view_index].canvasWidgetRenderState());
                 }
             }
@@ -450,15 +546,57 @@ pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
             } });
         }
 
-        pub fn editAutomationCanvasWidgetText(self: *Runtime, view_index: usize, id: canvas.ObjectId, edit: canvas.TextInputEvent) anyerror!void {
+        /// Composition edits ride the SAME ime input events a real IME
+        /// session produces (`setAutomationCanvasWidgetText`'s
+        /// philosophy): the dispatch applies the edit to the retained
+        /// editor, stamps it onto the routed keyboard event so the app's
+        /// `on_input` mirror hears it, and journals the input so a
+        /// recorded session replays the composition byte-identically.
+        /// Writing the editor directly (the previous shape) kept the
+        /// model out of the loop — the same divergence the keyboard
+        /// choke point closes for Escape's clear.
+        pub fn composeAutomationCanvasWidgetText(
+            self: *Runtime,
+            app: runtime_api.App(Runtime),
+            view_index: usize,
+            id: canvas.ObjectId,
+            kind: platform.GpuSurfaceInputKind,
+            text: []const u8,
+        ) anyerror!void {
             try focusAutomationCanvasWidget(self, view_index, id);
             if (!self.views[view_index].canEditCanvasWidgetText(id)) return error.InvalidCommand;
-            const dirty = try self.views[view_index].applyCanvasWidgetTextEdit(id, edit) orelse return;
+            try self.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+                .window_id = self.views[view_index].window_id,
+                .label = self.views[view_index].label,
+                .kind = kind,
+                .timestamp_ns = automationInputTimestampNs(),
+                .text = text,
+            } });
+        }
+
+        /// Selection edits have no platform input kind to ride, so the
+        /// verb synthesizes the routed keyboard event the clipboard and
+        /// context-menu edits use: the keyboard choke point applies the
+        /// stamped edit to the retained editor and the app dispatch
+        /// keeps the model's selection mirror honest. (The journal sees
+        /// this verb as the outer `widget_accessibility_action` record
+        /// its dispatch stages; replaying that record re-runs the verb.)
+        pub fn editAutomationCanvasWidgetText(self: *Runtime, app: runtime_api.App(Runtime), view_index: usize, id: canvas.ObjectId, edit: canvas.TextInputEvent) anyerror!void {
+            try focusAutomationCanvasWidget(self, view_index, id);
+            if (!self.views[view_index].canEditCanvasWidgetText(id)) return error.InvalidCommand;
+            const target = self.views[view_index].widgetLayoutTree().focusTargetById(id) orelse return error.InvalidCommand;
+            var keyboard_event: runtime_api.CanvasWidgetKeyboardEvent = .{
+                .window_id = self.views[view_index].window_id,
+                .view_label = self.views[view_index].label,
+                .keyboard = .{ .phase = .key_down, .focused_id = id, .edit = edit },
+                .target = target,
+            };
             // Same observability contract as selectAutomationCanvasWidget:
             // the repaint this edit triggers must publish its completing
             // frame, so record the automation input it resolves.
             self.views[view_index].recordGpuSurfaceInputTimestamp(automationInputTimestampNs());
-            try CanvasWidgetEventMethods().invalidateForCanvasWidgetDirty(self, view_index, dirty);
+            try CanvasWidgetEventMethods().updateCanvasWidgetTextFromKeyboard(self, &keyboard_event);
+            try self.dispatchEvent(app, .{ .canvas_widget_keyboard = keyboard_event });
         }
 
         pub fn dispatchAutomationCanvasWidgetDrag(self: *Runtime, app: runtime_api.App(Runtime), view_index: usize, id: canvas.ObjectId, value: []const u8) anyerror!void {
@@ -518,13 +656,6 @@ pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
                 .point = bounds.center(),
                 .paths = paths,
             } });
-        }
-
-        fn automationWidgetActionViewIndex(self: *Runtime, action: AutomationWidgetAction) anyerror!usize {
-            const view_index = try automationGpuSurfaceViewIndexByLabel(self, action.view_label);
-            const actions = canvasWidgetActionsForId(self, view_index, action.id) orelse return error.InvalidCommand;
-            if (!automationWidgetActionSupported(actions, action.action)) return error.InvalidCommand;
-            return view_index;
         }
 
         fn automationWidgetTargetViewIndex(self: *Runtime, target: AutomationWidgetTarget) anyerror!usize {

@@ -249,7 +249,13 @@ pub const elements = [_]ElementInfo{
     .{ .code = 36, .name = "switch", .widget_kind = "switch_control", .takes_text = true, .a11y_name = .control },
     .{ .code = 37, .name = "table-cell", .widget_kind = "data_cell", .takes_text = true },
     .{ .code = 38, .name = "toggle-button", .widget_kind = "toggle_button", .takes_text = true, .icon_attr = true, .a11y_name = .control },
-    .{ .code = 39, .name = "tooltip", .widget_kind = "tooltip", .takes_text = true, .hit_target = false },
+    // Tooltip is anchorable: `anchor="above|below"` floats it against
+    // its PARENT's frame (the trigger, or the stack wrapping trigger +
+    // tooltip), and the RUNTIME owns its visibility — hidden until the
+    // hover-intent delay on the trigger fires (see `tooltip-delay`).
+    // Without `anchor` it stays the classic static text leaf that
+    // paints whenever the view renders it.
+    .{ .code = 39, .name = "tooltip", .widget_kind = "tooltip", .takes_text = true, .hit_target = false, .anchorable = true },
     // Value controls and text entry.
     .{ .code = 40, .name = "checkbox", .widget_kind = "checkbox", .a11y_name = .control },
     .{ .code = 41, .name = "radio", .widget_kind = "radio", .a11y_name = .control },
@@ -306,6 +312,23 @@ pub const elements = [_]ElementInfo{
     // end, the reference's trailing dock), so the element mints ONE
     // code and no attribute codes at all.
     .{ .code = 65, .name = "reactions", .rule_hook = "reactions" },
+    // The media surface: a leaf compositing a texture PRODUCED OUTSIDE
+    // the widget tree (video decoder, camera preview, an external
+    // renderer like mpv) into the layout like any widget. Its `surface`
+    // attribute binds the model-owned u64 surface id a producer targets
+    // (`Runtime.acquireMediaSurfaceProducer`) — the runtime-image-id
+    // binding shape, never a markup literal. Display-only like image
+    // and chart (presses fall through); pictorial for the a11y lint.
+    .{ .code = 66, .name = "media-surface", .widget_kind = "media_surface", .hit_target = false, .a11y_name = .image },
+    // The image leaf: draws a RUNTIME-REGISTERED image by its
+    // model-owned u64 ImageId — the id `Cmd.imageLoad` /
+    // `fx.loadImage` / `fx.registerImageBytes` registered pixels
+    // under. Its `image` attribute is the avatar binding shape exactly
+    // (attr 38, scope broadened): one {binding}, never a markup
+    // literal; 0 draws nothing (the image-leaf convention — an avatar
+    // falls back to initials instead). Display-only like media-surface
+    // and chart (presses fall through); pictorial for the a11y lint.
+    .{ .code = 67, .name = "image", .widget_kind = "image", .hit_target = false, .a11y_name = .image },
 };
 
 // ------------------------------------------------------------- attributes
@@ -357,6 +380,10 @@ pub const attrs = [_]AttrInfo{
     // Element-scoped specials.
     .{ .code = 36, .name = "name", .class = .icon, .group = .element },
     .{ .code = 37, .name = "icon", .class = .icon, .group = .element },
+    // The runtime-image binding (avatar and image; the validator
+    // scopes it): one {binding} to the model-owned u64 ImageId the app
+    // registered at runtime — ids are model data, never markup
+    // literals; 0 is the no-image sentinel.
     .{ .code = 38, .name = "image", .class = .binding_only, .group = .element },
     .{ .code = 39, .name = "anchor", .class = .option, .group = .element },
     .{ .code = 40, .name = "anchor-alignment", .class = .option, .group = .element },
@@ -450,6 +477,22 @@ pub const attrs = [_]AttrInfo{
     // silently inert). No `field`: the engines apply it to
     // `ElementOptions.style`, not a flat option field.
     .{ .code = 79, .name = "quiet-hover", .class = .flag, .group = .option },
+    // Hover-intent show delay for ANCHORED tooltips (tooltip only, and
+    // only beside `anchor`; the validator scopes both), in whole
+    // milliseconds. The runtime shows an anchored tooltip after its
+    // trigger has been hovered this long on the recorded frame clock —
+    // 0 shows the instant the trigger is hovered. Negative is
+    // unreachable from markup; absent keeps the token default
+    // (`ControlMetricTokens.tooltip_show_delay_ms`).
+    .{ .code = 80, .name = "tooltip-delay", .class = .whole, .group = .option, .field = "tooltip_delay" },
+    // The media-surface producer rendezvous (media-surface only; the
+    // validator scopes it): one {binding} to the model-owned u64 surface
+    // id a producer targets (`Runtime.acquireMediaSurfaceProducer`) —
+    // ids are model data in the runtime-image-id spirit, never markup
+    // literals; 0 is the unbound sentinel (the surface draws nothing,
+    // like an image leaf with id 0), and usable ids stay below the
+    // reserved namespace bit (bit 63), which acquire refuses.
+    .{ .code = 81, .name = "surface", .class = .binding_only, .group = .element },
 };
 
 // ----------------------------------------------------------------- events

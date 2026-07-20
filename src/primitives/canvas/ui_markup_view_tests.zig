@@ -716,6 +716,84 @@ test "resize-duration and resize-easing on split stamp the layout-tween declarat
     try testing.expectEqual(canvas.Easing.standard, plain.resize_easing);
 }
 
+test "anchor and tooltip-delay on tooltip stamp the hover-intent declaration" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model = Model{};
+
+    // An anchored tooltip declaring its own delay, an anchored tooltip
+    // on the token default, and a bare static tooltip that keeps the
+    // classic paints-when-rendered leaf — so existing documents lower
+    // byte-identically.
+    var view = try InboxMarkup.init(arena, "<column>\n  <stack>\n    <text>Bold</text>\n    <tooltip anchor=\"above\" tooltip-delay=\"250\">Bold the selection</tooltip>\n  </stack>\n  <stack>\n    <text>Link</text>\n    <tooltip anchor=\"below\">Insert a link</tooltip>\n  </stack>\n  <tooltip>Copied!</tooltip>\n</column>");
+    var ui = InboxUi.init(arena);
+    const tree = try ui.finalize(try view.build(&ui, &model));
+
+    const declared = findByText(tree.root, .tooltip, "Bold the selection").?;
+    try testing.expectEqual(@as(i32, 250), declared.tooltip_delay_ms);
+    try testing.expectEqual(canvas.WidgetAnchorPlacement.above, declared.layout.anchor.?.placement);
+
+    const defaulted = findByText(tree.root, .tooltip, "Insert a link").?;
+    try testing.expectEqual(@as(i32, -1), defaulted.tooltip_delay_ms);
+    try testing.expectEqual(canvas.WidgetAnchorPlacement.below, defaulted.layout.anchor.?.placement);
+
+    const static = findByText(tree.root, .tooltip, "Copied!").?;
+    try testing.expectEqual(@as(i32, -1), static.tooltip_delay_ms);
+    try testing.expectEqual(@as(?canvas.WidgetAnchor, null), static.layout.anchor);
+}
+
+test "tooltip-delay past i32 max fails the build instead of trapping" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model = Model{};
+
+    // One past maxInt(i32): the option field's own type is the bound,
+    // so the cast that used to trap is now the grid-lines teaching
+    // error. The value parses fine as a 64-bit literal — the failure
+    // must come from the attribute seam, not the expression parser.
+    var overflow_view = try InboxMarkup.init(arena, "<column>\n  <stack>\n    <text>Bold</text>\n    <tooltip anchor=\"above\" tooltip-delay=\"2147483648\">Bold the selection</tooltip>\n  </stack>\n</column>");
+    var overflow_ui = InboxUi.init(arena);
+    try testing.expectError(error.MarkupBuild, overflow_view.build(&overflow_ui, &model));
+    try testing.expectEqualStrings("expected a non-negative whole number", overflow_view.diagnostic.message);
+
+    // Boundary values pass: 0 (the instant-show escape hatch) and the
+    // type's exact max.
+    var boundary_view = try InboxMarkup.init(arena, "<column>\n  <stack>\n    <text>Bold</text>\n    <tooltip anchor=\"above\" tooltip-delay=\"0\">Bold the selection</tooltip>\n  </stack>\n  <stack>\n    <text>Link</text>\n    <tooltip anchor=\"below\" tooltip-delay=\"2147483647\">Insert a link</tooltip>\n  </stack>\n</column>");
+    var boundary_ui = InboxUi.init(arena);
+    const tree = try boundary_ui.finalize(try boundary_view.build(&boundary_ui, &model));
+    try testing.expectEqual(@as(i32, 0), findByText(tree.root, .tooltip, "Bold the selection").?.tooltip_delay_ms);
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), findByText(tree.root, .tooltip, "Insert a link").?.tooltip_delay_ms);
+}
+
+test "tooltip-delay model binding past i32 max fails the build instead of trapping" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Bindings deliver i64 model values straight into the same cast
+    // seam the literal path uses, so an out-of-range model value must
+    // produce the same teaching error — per-build, since only the
+    // value (not the document) is wrong.
+    const DelayModel = struct { delay: i64 = 0 };
+    const DelayMarkup = markup_view.MarkupView(DelayModel, Msg);
+    const source = "<column>\n  <stack>\n    <text>Bold</text>\n    <tooltip anchor=\"above\" tooltip-delay=\"{delay}\">Bold the selection</tooltip>\n  </stack>\n</column>";
+
+    var overflow_view = try DelayMarkup.init(arena, source);
+    var overflow_ui = InboxUi.init(arena);
+    const overflow_model = DelayModel{ .delay = @as(i64, std.math.maxInt(i32)) + 1 };
+    try testing.expectError(error.MarkupBuild, overflow_view.build(&overflow_ui, &overflow_model));
+    try testing.expectEqualStrings("expected a non-negative whole number", overflow_view.diagnostic.message);
+
+    // The same document lowers when the model holds an in-range value.
+    var ok_view = try DelayMarkup.init(arena, source);
+    var ok_ui = InboxUi.init(arena);
+    const ok_model = DelayModel{ .delay = 250 };
+    const tree = try ok_ui.finalize(try ok_view.build(&ok_ui, &ok_model));
+    try testing.expectEqual(@as(i32, 250), findByText(tree.root, .tooltip, "Bold the selection").?.tooltip_delay_ms);
+}
+
 test "resize-easing value vocabulary mirrors the live Easing enum" {
     // The validator's std-only mirror of the enum's member names; a new
     // member cannot ship without its markup spelling.
@@ -1243,9 +1321,11 @@ test "the registry's a11y name classes match the engine's control predicates" {
             try testing.expect(canvas.widgetKindHitTarget(kind));
             try testing.expect(canvas.widgetKindClaimsPress(kind));
         }
-        // Image-class elements are announced under the image role.
+        // Image-class elements are announced under the image role:
+        // avatar, the media surface, and the image leaf (pictorial
+        // content whose missing label degrades but never blocks).
         if (entry.a11y_name == .image) {
-            try testing.expectEqual(canvas.WidgetKind.avatar, kind);
+            try testing.expect(kind == .avatar or kind == .media_surface or kind == .image);
         }
     }
 }
@@ -1328,7 +1408,7 @@ test "the registry's takes-children predicate matches the interpreter's takes-ch
 ///   lowered through `Ui.inputGroup`), so no plain element maps to the
 ///   kind here — like chart, the bespoke builder is the channel.
 const markup_excluded_widget_kinds = [_]canvas.WidgetKind{
-    .image, .icon_button, .data_grid, .popover, .menu_surface, .segmented_control, .chart, .split_divider, .input_group,
+    .icon_button, .data_grid, .popover, .menu_surface, .segmented_control, .chart, .split_divider, .input_group,
 };
 
 fn kindExpressible(kind: canvas.WidgetKind) bool {
@@ -2289,6 +2369,9 @@ pub const AvatarModel = struct {
     /// `fx.registerImageBytes`.
     user_image: canvas.ImageId = 0,
     user_name: []const u8 = "Casey Torres",
+    /// A signed id field: bindings evaluate as i64, so a negative must
+    /// reach the image seam as a value, never trap in the u64 cast.
+    stale_image: i64 = -1,
 
     /// A pub fn producing an ImageId binds like a field.
     pub fn teammateImage(model: *const AvatarModel) canvas.ImageId {
@@ -2300,6 +2383,14 @@ pub const avatar_markup_source =
     \\<row gap="8" cross="center">
     \\  <avatar image="{user_image}" label="{user_name}">CT</avatar>
     \\  <avatar image="{teammateImage}">NS</avatar>
+    \\</row>
+;
+
+/// A negative model value into avatar's u64 image seam: both engines
+/// must fail the build with the avatar teaching, never trap.
+pub const avatar_negative_markup_source =
+    \\<row>
+    \\  <avatar image="{stale_image}">CT</avatar>
     \\</row>
 ;
 
@@ -2366,22 +2457,220 @@ test "avatar image misuse fails the build with the teaching messages" {
         .{
             // A literal id is not model data.
             .source = "<row>\n  <avatar image=\"7\">CT</avatar>\n</row>",
-            .message = canvas.ui_markup.avatar_image_message,
+            .message = canvas.ui_markup.image_binding_message,
         },
         .{
             // The binding must produce an integer ImageId (user_name is text).
             .source = "<row>\n  <avatar image=\"{user_name}\">CT</avatar>\n</row>",
-            .message = canvas.ui_markup.avatar_image_message,
+            .message = canvas.ui_markup.image_binding_message,
+        },
+        .{
+            // A negative integer can never be a u64 ImageId: the
+            // teaching failure, not an @intCast trap.
+            .source = avatar_negative_markup_source,
+            .message = canvas.ui_markup.image_binding_message,
         },
         .{
             // Scoped to avatar: the other image elements stay Zig views.
             .source = "<row>\n  <badge image=\"{user_image}\">3</badge>\n</row>",
-            .message = canvas.ui_markup.avatar_image_element_message,
+            .message = canvas.ui_markup.image_binding_element_message,
         },
     };
     for (cases) |case| {
         var view = try AvatarMarkup.init(arena, case.source);
         var ui = AvatarUi.init(arena);
+        try testing.expectError(error.MarkupBuild, view.build(&ui, &model));
+        try testing.expectEqualStrings(case.message, view.diagnostic.message);
+        try testing.expect(view.diagnostic.line > 0);
+    }
+}
+
+// -------------------------------------------- media-surface id binding
+
+pub const SurfaceMsg = union(enum) { refresh };
+
+pub const SurfaceModel = struct {
+    preview: u64 = 5,
+    /// A signed id field: bindings evaluate as i64, so a negative must
+    /// reach the surface seam as a value, never trap in the u64 cast.
+    stale_surface: i64 = -3,
+};
+
+pub const surface_markup_source =
+    \\<column>
+    \\  <media-surface surface="{preview}" label="Preview" />
+    \\</column>
+;
+
+/// A negative model value into media-surface's u64 surface seam: both
+/// engines must fail the build with the surface teaching, never trap.
+pub const surface_negative_markup_source =
+    \\<column>
+    \\  <media-surface surface="{stale_surface}" label="Preview" />
+    \\</column>
+;
+
+pub const SurfaceUi = canvas.Ui(SurfaceMsg);
+
+test "the media-surface surface binding resolves the model id; negatives fail the build" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const SurfaceMarkup = markup_view.MarkupView(SurfaceModel, SurfaceMsg);
+    const model = SurfaceModel{};
+
+    // The u64 model id rides options.image into the widget's image_id
+    // (the media surface's surface-id channel).
+    var view = try SurfaceMarkup.init(arena, surface_markup_source);
+    var ui = SurfaceUi.init(arena);
+    const tree = try ui.finalize(try view.build(&ui, &model));
+    const surface = tree.root.children[0];
+    try testing.expectEqual(canvas.WidgetKind.media_surface, surface.kind);
+    try testing.expectEqual(@as(canvas.ImageId, 5), surface.image_id);
+
+    // A negative integer can never be a u64 surface id: the teaching
+    // failure, not an @intCast trap.
+    var negative_view = try SurfaceMarkup.init(arena, surface_negative_markup_source);
+    var negative_ui = SurfaceUi.init(arena);
+    try testing.expectError(error.MarkupBuild, negative_view.build(&negative_ui, &model));
+    try testing.expectEqualStrings(canvas.ui_markup.media_surface_surface_message, negative_view.diagnostic.message);
+    try testing.expect(negative_view.diagnostic.line > 0);
+}
+
+// ------------------------------------------------ image leaf id binding
+
+pub const ImageLeafMsg = union(enum) { refresh };
+
+pub const ImageLeafModel = struct {
+    /// Runtime-registered ImageId kept in the model (0 = no image, the
+    /// leaf draws nothing) — the id lands here from `Cmd.imageLoad`'s
+    /// loaded result (or `fx.registerImageBytes` on the Zig tier).
+    cover: canvas.ImageId = 0,
+    /// A signed id field: bindings evaluate as i64, so a negative must
+    /// reach the image seam as a value, never trap in the u64 cast.
+    stale_image: i64 = -2,
+
+    /// A pub fn producing an ImageId binds like a field.
+    pub fn thumbnail(model: *const ImageLeafModel) canvas.ImageId {
+        return model.cover + 1;
+    }
+};
+
+pub const image_markup_source =
+    \\<row gap="8">
+    \\  <image image="{cover}" width="120" height="80" label="Cover art" />
+    \\  <image image="{thumbnail}" width="48" height="48" label="" />
+    \\</row>
+;
+
+/// A negative model value into the image leaf's u64 id seam: both
+/// engines must fail the build with the image teaching, never trap.
+pub const image_negative_markup_source =
+    \\<row>
+    \\  <image image="{stale_image}" label="Cover art" />
+    \\</row>
+;
+
+pub const ImageLeafUi = canvas.Ui(ImageLeafMsg);
+
+/// The hand-written equivalent of the image markup: `ui.image` with
+/// `ElementOptions.image`, the parity baseline the compiled suite
+/// shares.
+pub fn handImageLeafView(ui: *ImageLeafUi, model: *const ImageLeafModel) ImageLeafUi.Node {
+    return ui.row(.{ .gap = 8 }, .{
+        ui.image(.{ .image = model.cover, .width = 120, .height = 80, .semantics = .{ .label = "Cover art" } }),
+        ui.image(.{ .image = model.thumbnail(), .width = 48, .height = 48, .semantics = .{ .label = "" } }),
+    });
+}
+
+test "the image leaf binds a dynamic ImageId from model fields and fns" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ImageMarkup = markup_view.MarkupView(ImageLeafModel, ImageLeafMsg);
+    const model = ImageLeafModel{ .cover = 42 };
+
+    var view = try ImageMarkup.init(arena, image_markup_source);
+    var markup_ui = ImageLeafUi.init(arena);
+    const markup_tree = try markup_ui.finalize(try view.build(&markup_ui, &model));
+
+    var hand_ui = ImageLeafUi.init(arena);
+    const hand_tree = try hand_ui.finalize(handImageLeafView(&hand_ui, &model));
+
+    var markup_ids: std.ArrayListUnmanaged(canvas.ObjectId) = .empty;
+    defer markup_ids.deinit(testing.allocator);
+    var hand_ids: std.ArrayListUnmanaged(canvas.ObjectId) = .empty;
+    defer hand_ids.deinit(testing.allocator);
+    try collectIds(markup_tree.root, &markup_ids, testing.allocator);
+    try collectIds(hand_tree.root, &hand_ids, testing.allocator);
+    try testing.expectEqualSlices(canvas.ObjectId, hand_ids.items, markup_ids.items);
+
+    // The field binding and the fn binding both land in image_id.
+    const cover = markup_tree.root.children[0];
+    try testing.expectEqual(canvas.WidgetKind.image, cover.kind);
+    try testing.expectEqual(@as(canvas.ImageId, 42), cover.image_id);
+    try testing.expectEqualStrings("Cover art", cover.semantics.label);
+    const thumbnail = markup_tree.root.children[1];
+    try testing.expectEqual(@as(canvas.ImageId, 43), thumbnail.image_id);
+
+    // 0 is the "no image" sentinel: the leaf renders nothing (the
+    // model simply has not loaded the image yet).
+    const empty_model = ImageLeafModel{};
+    var empty_ui = ImageLeafUi.init(arena);
+    const empty_tree = try empty_ui.finalize(try view.build(&empty_ui, &empty_model));
+    try testing.expectEqual(@as(canvas.ImageId, 0), empty_tree.root.children[0].image_id);
+}
+
+test "image leaf misuse fails the build with the teaching messages" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model = ImageLeafModel{};
+    const ImageMarkup = markup_view.MarkupView(ImageLeafModel, ImageLeafMsg);
+
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        .{
+            // A literal id is not model data.
+            .source = "<row>\n  <image image=\"7\" label=\"Art\" />\n</row>",
+            .message = canvas.ui_markup.image_binding_message,
+        },
+        .{
+            // A negative integer can never be a u64 ImageId: the
+            // teaching failure, not an @intCast trap.
+            .source = image_negative_markup_source,
+            .message = canvas.ui_markup.image_binding_message,
+        },
+        .{
+            // A leaf like icon: widget layout gives an image no child
+            // slots, so a nested caption would silently vanish - the
+            // build refuses it instead (the compiled engine rejects
+            // the same construct as a compile error).
+            .source = "<row>\n  <image image=\"{cover}\" label=\"Art\"><text>Caption</text></image>\n</row>",
+            .message = canvas.ui_markup.image_children_message,
+        },
+        .{
+            // Markup that skipped validation (hot reload) can reach the
+            // engine without the binding: the leaf could only ever
+            // render nothing, so the build refuses it exactly like the
+            // validator (the compiled engine rejects the same construct
+            // as a compile error).
+            .source = "<row>\n  <image label=\"Art\" />\n</row>",
+            .message = canvas.ui_markup.image_missing_image_message,
+        },
+        .{
+            // The children check reads the ORIGINAL node: a context-menu
+            // child is extracted as host metadata before the content
+            // rules, but the validator rejects it on the raw node - the
+            // build agrees instead of quietly accepting a menu-bearing
+            // leaf the validator refuses (the compiled engine rejects
+            // the same construct as a compile error).
+            .source = "<row>\n  <image image=\"{cover}\" label=\"Art\" on-press=\"refresh\"><context-menu><menu-item on-press=\"refresh\">Reload</menu-item></context-menu></image>\n</row>",
+            .message = canvas.ui_markup.image_children_message,
+        },
+    };
+    for (cases) |case| {
+        var view = try ImageMarkup.init(arena, case.source);
+        var ui = ImageLeafUi.init(arena);
         try testing.expectError(error.MarkupBuild, view.build(&ui, &model));
         try testing.expectEqualStrings(case.message, view.diagnostic.message);
         try testing.expect(view.diagnostic.line > 0);
@@ -3758,7 +4047,8 @@ test "reactions misuse fails the build with the pinned teaching messages" {
 
     // The pill's literal run rides the tofu guard: a codepoint outside
     // the bundled face renders as a tofu box on the reference path, so
-    // the validator teaches vector icons or plain words instead.
+    // the validator teaches the real paths — a registered covering
+    // font behind a binding, a vector icon, or plain words.
     const emoji = "<column>\n  <bubble><text>hi</text><reactions>\u{1F44D}</reactions></bubble>\n</column>";
     var parser = canvas.ui_markup.Parser.init(arena, emoji);
     const document = try parser.parse();

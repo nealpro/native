@@ -51,6 +51,9 @@ const AppKitEvent = extern struct {
     y: f64,
     open: c_int,
     focused: c_int,
+    /// WINDOW_FRAME: nonzero while the window is alive but hidden by
+    /// its close_policy (`open` stays 1 for the whole hidden stretch).
+    hidden: c_int,
     label: [*]const u8,
     label_len: usize,
     shortcut_id: [*]const u8,
@@ -131,6 +134,7 @@ extern fn native_sdk_appkit_set_dock_icon_rgba(host: *AppKitHost, pixels: [*]con
 extern fn native_sdk_appkit_set_dock_icon_file(host: *AppKitHost, path: [*]const u8, path_len: usize) void;
 extern fn native_sdk_appkit_run(host: *AppKitHost, callback: AppKitCallback, context: ?*anyopaque) void;
 extern fn native_sdk_appkit_stop(host: *AppKitHost) void;
+extern fn native_sdk_appkit_request_stop(host: *AppKitHost) void;
 extern fn native_sdk_appkit_load_webview(host: *AppKitHost, source: [*]const u8, source_len: usize, source_kind: c_int, asset_root: [*]const u8, asset_root_len: usize, asset_entry: [*]const u8, asset_entry_len: usize, asset_origin: [*]const u8, asset_origin_len: usize, spa_fallback: c_int) void;
 extern fn native_sdk_appkit_load_window_webview(host: *AppKitHost, window_id: u64, source: [*]const u8, source_len: usize, source_kind: c_int, asset_root: [*]const u8, asset_root_len: usize, asset_entry: [*]const u8, asset_entry_len: usize, asset_origin: [*]const u8, asset_origin_len: usize, spa_fallback: c_int) void;
 extern fn native_sdk_appkit_set_bridge_callback(host: *AppKitHost, callback: AppKitBridgeCallback, context: ?*anyopaque) void;
@@ -147,6 +151,8 @@ extern fn native_sdk_appkit_set_window_content_min_size(host: *AppKitHost, windo
 extern fn native_sdk_appkit_focus_window(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_close_window(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_minimize_window(host: *AppKitHost, window_id: u64) c_int;
+extern fn native_sdk_appkit_show_window(host: *AppKitHost, window_id: u64) c_int;
+extern fn native_sdk_appkit_set_window_close_policy(host: *AppKitHost, window_id: u64, close_policy: c_int) c_int;
 extern fn native_sdk_appkit_start_window_drag(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_window_chrome_insets(host: *AppKitHost, window_id: u64, top: *f64, left: *f64, bottom: *f64, right: *f64, buttons_x: *f64, buttons_y: *f64, buttons_width: *f64, buttons_height: *f64) c_int;
 extern fn native_sdk_appkit_create_view(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, kind: c_int, parent: [*]const u8, parent_len: usize, x: f64, y: f64, width: f64, height: f64, layer: c_int, visible: c_int, enabled: c_int, role: [*]const u8, role_len: usize, accessibility_label: [*]const u8, accessibility_label_len: usize, text: [*]const u8, text_len: usize, command: [*]const u8, command_len: usize) c_int;
@@ -187,7 +193,8 @@ extern fn native_sdk_appkit_close_webview(host: *AppKitHost, window_id: u64, lab
 extern fn native_sdk_appkit_clipboard_read(host: *AppKitHost, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_appkit_measure_text(font_id: u64, size: f64, text: [*]const u8, text_len: usize) f64;
 extern fn native_sdk_appkit_measure_text_advances(font_id: u64, size: f64, text: [*]const u8, text_len: usize, advances: [*]f32) c_int;
-extern fn native_sdk_appkit_register_font(font_id: u64, bytes: [*]const u8, bytes_len: usize) c_int;
+extern fn native_sdk_appkit_register_font(font_id: u64, bytes: [*]const u8, bytes_len: usize, out_token: *u64) c_int;
+extern fn native_sdk_appkit_unregister_font(font_id: u64, token: u64) c_int;
 extern fn native_sdk_appkit_register_bundled_fonts() void;
 extern fn native_sdk_appkit_decode_image(bytes: [*]const u8, bytes_len: usize, pixels: [*]u8, pixels_len: usize, out_width: *usize, out_height: *usize) c_int;
 extern fn native_sdk_appkit_clipboard_write(host: *AppKitHost, text: [*]const u8, text_len: usize) void;
@@ -545,6 +552,10 @@ pub const MacPlatform = struct {
         // (AppKit `contentMinSize`); the create call above registers
         // the window under its id, so the floor applies right after.
         applyWindowContentMinSize(host, window_options.id, window_options.min_width, window_options.min_height);
+        // Same timing for the declared close policy: the manifest's
+        // .hide threads through here so the STARTUP window's red
+        // button hides from the first frame on.
+        applyWindowClosePolicy(host, window_options.id, window_options.close_policy);
         return .{
             .host = host,
             .web_engine = web_engine,
@@ -583,6 +594,8 @@ pub const MacPlatform = struct {
                 .focus_window_fn = focusWindow,
                 .close_window_fn = closeWindow,
                 .minimize_window_fn = minimizeWindow,
+                .show_window_fn = showWindow,
+                .quit_app_fn = quitApp,
                 .start_window_drag_fn = startWindowDrag,
                 .window_chrome_fn = windowChrome,
                 .create_view_fn = createView,
@@ -640,6 +653,7 @@ pub const MacPlatform = struct {
                 .upload_gpu_surface_image_fn = uploadGpuSurfaceImage,
                 .remove_gpu_surface_image_fn = removeGpuSurfaceImage,
                 .register_gpu_surface_font_fn = registerGpuSurfaceFont,
+                .unregister_gpu_surface_font_fn = unregisterGpuSurfaceFont,
                 .update_widget_accessibility_fn = updateWidgetAccessibility,
                 .measure_text_fn = measureText,
                 .measure_text_advances_fn = measureTextAdvances,
@@ -665,6 +679,10 @@ pub const MacPlatform = struct {
             .recent_documents,
             .credentials,
             .app_activation_events,
+            // close_policy .hide: windowShouldClose orders the window
+            // out instead of closing, the Dock reopen re-shows it —
+            // both hosts (AppKit and the CEF variant) implement it.
+            .window_hide_on_close,
             => true,
             .context_menus => true,
             .native_views,
@@ -769,6 +787,7 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
                 .scale_factor = @floatCast(event.scale),
                 .open = event.open != 0,
                 .focused = event.focused != 0,
+                .hidden = event.hidden != 0,
             } });
         },
         .shortcut => state.emit(.{ .shortcut = .{
@@ -906,6 +925,9 @@ fn gpuSurfaceInputEventFromAppKitEvent(event: *const AppKitEvent) platform_mod.G
         .text = event.input_text[0..event.input_text_len],
         .composition_cursor = if (event.has_composition_cursor != 0) event.composition_cursor else null,
         .modifiers = shortcutModifiersFromFlags(event.shortcut_modifiers),
+        // The pinch magnification delta rides the ABI event's `scale`
+        // field (zero on every non-pinch input emission).
+        .scale = @floatCast(event.scale),
     };
 }
 
@@ -929,6 +951,16 @@ pub fn installHeadlessTextServices(services: *platform_mod.PlatformServices) voi
     services.measure_text_fn = measureText;
     services.measure_text_advances_fn = measureTextAdvances;
     services.register_gpu_surface_font_fn = registerGpuSurfaceFont;
+    services.unregister_gpu_surface_font_fn = unregisterGpuSurfaceFont;
+}
+
+/// Headless image codec for session replay: the SAME CGImageSource
+/// decode a live host serves (see `decodeImage` below — a context-free
+/// bytes-to-pixels call, no window, no run loop), so journaled image
+/// bytes re-register the identical pixels under a headless replay on
+/// the same platform.
+pub fn installHeadlessImageCodec(services: *platform_mod.PlatformServices) void {
+    services.decode_image_fn = decodeImage;
 }
 
 fn measureText(context: ?*anyopaque, font_id: u64, size: f32, text: []const u8) f32 {
@@ -1040,6 +1072,22 @@ fn showModeInt(mode: platform_mod.WindowShowMode) c_int {
     };
 }
 
+fn closePolicyInt(policy: platform_mod.WindowClosePolicy) c_int {
+    return switch (policy) {
+        .quit => 0,
+        .hide => 1,
+    };
+}
+
+/// Register a window's declared close policy with the host, right
+/// after create (the min-size-floor pattern: close handling is host
+/// window state fixed for the window's life). `.quit` skips the call —
+/// it IS the host default.
+fn applyWindowClosePolicy(host: *AppKitHost, window_id: u64, policy: platform_mod.WindowClosePolicy) void {
+    if (policy == .quit) return;
+    _ = native_sdk_appkit_set_window_close_policy(host, window_id, closePolicyInt(policy));
+}
+
 /// Apply a declared content min-size floor to a created window
 /// (AppKit `contentMinSize`). Zero/negative/non-finite floors are the
 /// "no floor" sentinel and skip the call — the window keeps AppKit's
@@ -1057,6 +1105,7 @@ fn createWindow(context: ?*anyopaque, options: platform_mod.WindowOptions) anyer
     const frame = options.default_frame;
     if (native_sdk_appkit_create_window(self.host, options.id, title.ptr, title.len, options.label.ptr, options.label.len, frame.x, frame.y, frame.width, frame.height, if (options.restore_state) 1 else 0, if (options.resizable) 1 else 0, titlebarStyleInt(options.titlebar), showModeInt(options.show)) == 0) return error.CreateFailed;
     applyWindowContentMinSize(self.host, options.id, options.min_width, options.min_height);
+    applyWindowClosePolicy(self.host, options.id, options.close_policy);
     return .{
         .id = options.id,
         .label = options.label,
@@ -1081,6 +1130,28 @@ fn closeWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!
 fn minimizeWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_appkit_minimize_window(self.host, window_id) == 0) return error.WindowNotFound;
+}
+
+fn showWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    if (native_sdk_appkit_show_window(self.host, window_id) == 0) return error.WindowNotFound;
+}
+
+/// The graceful quit: the same emitShutdown + stop the last-window
+/// close runs, ALWAYS deferred past the dispatch that requested it —
+/// this verb arrives mid dispatch (the command whose update returned
+/// it is still being dispatched), and `app_shutdown` must emit only
+/// after that dispatch returns, or a recording session seals its
+/// journal before the requesting command commits (the command record
+/// is lost and replay diverges). While the run loop is live the host
+/// queues one loop turn; before [NSApp run] (a quit from App.start's
+/// update, or from a boot command during the synchronous first canvas
+/// frame) it parks the request and drains it at top level — never the
+/// inline emit `native_sdk_appkit_stop` keeps for the host-side
+/// failed-START request.
+fn quitApp(context: ?*anyopaque) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    native_sdk_appkit_request_stop(self.host);
 }
 
 fn startWindowDrag(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
@@ -1477,10 +1548,30 @@ fn removeGpuSurfaceImage(context: ?*anyopaque, id: u64) anyerror!void {
 
 /// Registered canvas fonts feed the host's single font-resolution seam
 /// (measurement AND packet text drawing), which exists on both web
-/// engines, so this is deliberately not gated on `web_engine`.
-fn registerGpuSurfaceFont(context: ?*anyopaque, font: platform_mod.GpuSurfaceFontData) anyerror!void {
+/// engines, so this is deliberately not gated on `web_engine`. Returns
+/// the registration's ownership token: the AppKit host mints one per
+/// registration (font state there is per-process, so the token is what
+/// lets teardown remove exactly this registration under a shared id);
+/// the Chromium host retains no font state and reports 0 — nothing to
+/// own, nothing for an unregister to remove.
+fn registerGpuSurfaceFont(context: ?*anyopaque, font: platform_mod.GpuSurfaceFontData) anyerror!u64 {
     _ = context;
-    if (native_sdk_appkit_register_font(font.id, font.ttf.ptr, font.ttf.len) == 0) return error.InvalidGpuSurfaceFont;
+    var token: u64 = 0;
+    if (native_sdk_appkit_register_font(font.id, font.ttf.ptr, font.ttf.len, &token) == 0) return error.InvalidGpuSurfaceFont;
+    return token;
+}
+
+/// Teardown twin of the registration above: drop the host's per-id font
+/// state (the CoreText descriptor and its caches) when the runtime that
+/// registered the id deinits — but only while the id's current
+/// registration still carries `token`, so an older runtime's deinit
+/// never removes a face a newer runtime re-registered under the same
+/// id. Same seam as registration, so deliberately not gated on
+/// `web_engine` either; unregistering an id the host never saw, or with
+/// a stale token, is a no-op accept.
+fn unregisterGpuSurfaceFont(context: ?*anyopaque, id: u64, token: u64) anyerror!void {
+    _ = context;
+    if (native_sdk_appkit_unregister_font(id, token) == 0) return error.InvalidGpuSurfaceFont;
 }
 
 fn updateWidgetAccessibility(context: ?*anyopaque, snapshot: platform_mod.WidgetAccessibilitySnapshot) anyerror!void {
@@ -1813,6 +1904,9 @@ fn gpuSurfaceInputKindFromInt(value: c_int) platform_mod.GpuSurfaceInputKind {
         9 => .ime_commit_composition,
         10 => .ime_cancel_composition,
         11 => .pointer_cancel,
+        12 => .pinch_begin,
+        13 => .pinch_change,
+        14 => .pinch_end,
         else => .pointer_move,
     };
 }
@@ -2240,6 +2334,34 @@ test "mac gpu surface input maps pointer cancel" {
 
     const input = gpuSurfaceInputEventFromAppKitEvent(&event);
     try std.testing.expectEqual(platform_mod.GpuSurfaceInputKind.pointer_cancel, input.kind);
+}
+
+test "mac gpu surface input maps pinch phases and carries the magnification delta" {
+    const label = "timeline-canvas";
+    var event = std.mem.zeroes(AppKitEvent);
+    event.view_label = label.ptr;
+    event.view_label_len = label.len;
+    event.input_kind = 12;
+    try std.testing.expectEqual(platform_mod.GpuSurfaceInputKind.pinch_begin, gpuSurfaceInputEventFromAppKitEvent(&event).kind);
+
+    // The magnification delta rides the ABI event's `scale` field with
+    // the pointer anchor on x/y (the host's converted, top-left-origin
+    // pointer location).
+    event.input_kind = 13;
+    event.x = 160;
+    event.y = 120;
+    event.scale = 0.25;
+    const change = gpuSurfaceInputEventFromAppKitEvent(&event);
+    try std.testing.expectEqual(platform_mod.GpuSurfaceInputKind.pinch_change, change.kind);
+    try std.testing.expectEqual(@as(f32, 0.25), change.scale);
+    try std.testing.expectEqual(@as(f32, 160), change.x);
+    try std.testing.expectEqual(@as(f32, 120), change.y);
+
+    event.input_kind = 14;
+    event.scale = 0;
+    const end = gpuSurfaceInputEventFromAppKitEvent(&event);
+    try std.testing.expectEqual(platform_mod.GpuSurfaceInputKind.pinch_end, end.kind);
+    try std.testing.expectEqual(@as(f32, 0), end.scale);
 }
 
 test "mac appearance event maps color scheme" {

@@ -40,20 +40,31 @@
 //! that consumes it. Nested dispatches (automation-driven events inside
 //! `frame_requested`) commit innermost-first for the same reason.
 //!
+//! That feed-then-dispatch premise only holds if event boundaries are
+//! CAUSAL: every result journaled ahead of an event must answer a
+//! request issued by some EARLIER dispatch — otherwise the file-order
+//! feed reaches a result whose request does not exist yet and replay
+//! reports a false divergence. The live drain guarantees it: one drain
+//! pass consumes only completions that existed when the pass began
+//! (`Effects.DrainBoundary`), so a load spawned by an update handler
+//! inside the pass — even one fast enough to finish before the pass
+//! ends — delivers, and journals, under the NEXT wake's event record.
+//!
 //! Enum payloads ride as their declaration-order integer values, so
 //! reordering any journaled enum is a format break: bump
 //! `format_version` when one moves.
 //!
-//! Coverage note: automation driving that synthesizes PLATFORM events is
-//! fully journaled (widget-click/hold/context-press/drag/wheel/key,
-//! widget-action press/toggle/increment/decrement/set_text, resize,
-//! menu-command, shortcut, tray-action). The few automation verbs that
-//! mutate runtime widget state directly (widget-action
-//! focus/select/set_selection and the composition edits) bypass the
-//! platform boundary and do not journal in v1 — a recorded session using
-//! them replays without those mutations, and the next fingerprint
-//! checkpoint says so loudly. Drive text through `widget-key` and
-//! selection through pointer/key input when recording.
+//! Coverage note: automation driving is fully journaled. Verbs that
+//! synthesize PLATFORM events (widget-click/hold/context-press/drag/
+//! wheel/key/pinch, resize, menu-command, shortcut, tray-action) journal
+//! those events; every widget-action verb — including the direct-
+//! surface ones (focus, select, set_selection, set_text, and the
+//! composition edits) — journals as the outer-wins
+//! `widget_accessibility_action` record its dispatch stages, with the
+//! events it synthesizes inside suppressed as that record's children.
+//! Replaying the action record re-runs the verb through the same
+//! dispatch, so recorded sessions may drive text and selection through
+//! any verb.
 
 const std = @import("std");
 const geometry = @import("geometry");
@@ -70,8 +81,23 @@ pub const magic = "NSDKSJNL";
 /// enum orders bumps this; readers refuse other versions loudly rather
 /// than misreading yesterday's shape. v2 added the stream `buffering`
 /// flag to audio event and audio effect records; v3 added the spectrum
-/// band bytes to both (and the `.spectrum` audio kind).
-pub const format_version: u32 = 3;
+/// band bytes to both (and the `.spectrum` audio kind); v4 added the
+/// composition verbs (`set_composition`/`commit_composition`/
+/// `cancel_composition`, codes 11-13) to the accessibility-action
+/// record's verb enum — a v3 reader hitting one of those codes would
+/// have reported the file corrupt instead of refusing the skew; v5
+/// added the pinch magnification `scale` field to gpu-surface input
+/// records (a layout change every v4 reader would misparse) plus the
+/// `pinch_begin`/`pinch_change`/`pinch_end` input kinds (codes 12-14);
+/// v6 added the `hidden` flag to window-frame records (the
+/// `close_policy = .hide` window state — a layout change every v5
+/// reader would misparse); v7 added the `.image` effect-result kind
+/// (code 11) with its outcome/dimension fields and the blob-store
+/// content address (`image_blob_hash`/`image_blob_len`) appended to
+/// every effect record — a v6 reader would have called an image
+/// record's kind code corrupt and misparsed the longer layouts, so it
+/// refuses the skew at the preamble instead.
+pub const format_version: u32 = 7;
 
 // ------------------------------------------------------------- budgets
 //
@@ -421,6 +447,8 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
             try cursor.writeBool(state.focused);
             try cursor.writeBool(state.maximized);
             try cursor.writeBool(state.fullscreen);
+            // v6: alive-but-policy-hidden (`close_policy = .hide`).
+            try cursor.writeBool(state.hidden);
         },
         .window_focused => |window_id| {
             try cursor.writeEnum(EventTag.window_focused);
@@ -525,6 +553,8 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
                 try cursor.writeInt(u64, @intCast(composition_cursor));
             }
             try writeModifiers(&cursor, input.modifiers);
+            // v5: the pinch magnification delta (0 on non-pinch kinds).
+            try cursor.writeF32(input.scale);
         },
         .gpu_surface_scroll_driver => |driver| {
             try cursor.writeEnum(EventTag.gpu_surface_scroll_driver);
@@ -606,6 +636,7 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
                 .focused = try cursor.readBool(),
                 .maximized = try cursor.readBool(),
                 .fullscreen = try cursor.readBool(),
+                .hidden = try cursor.readBool(),
             } };
         },
         .window_focused => .{ .window_focused = try cursor.readInt(u64) },
@@ -735,23 +766,27 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
             if (try cursor.readBool()) {
                 composition_cursor = std.math.cast(usize, try cursor.readInt(u64)) orelse return error.JournalCorrupt;
             }
-            break :blk .{ .gpu_surface_input = .{
-                .window_id = window_id,
-                .label = label,
-                .kind = kind,
-                .timestamp_ns = timestamp_ns,
-                .pointer_id = pointer_id,
-                .x = x,
-                .y = y,
-                .button = button,
-                .pressure = pressure,
-                .delta_x = delta_x,
-                .delta_y = delta_y,
-                .key = key,
-                .text = text,
-                .composition_cursor = composition_cursor,
-                .modifiers = try readModifiers(&cursor),
-            } };
+            break :blk .{
+                .gpu_surface_input = .{
+                    .window_id = window_id,
+                    .label = label,
+                    .kind = kind,
+                    .timestamp_ns = timestamp_ns,
+                    .pointer_id = pointer_id,
+                    .x = x,
+                    .y = y,
+                    .button = button,
+                    .pressure = pressure,
+                    .delta_x = delta_x,
+                    .delta_y = delta_y,
+                    .key = key,
+                    .text = text,
+                    .composition_cursor = composition_cursor,
+                    .modifiers = try readModifiers(&cursor),
+                    // v5: the pinch magnification delta (0 on non-pinch kinds).
+                    .scale = try cursor.readF32(),
+                },
+            };
         },
         .gpu_surface_scroll_driver => blk: {
             const window_id = try cursor.readInt(u64);
@@ -832,6 +867,13 @@ pub fn encodeEffect(record: EffectResultRecord, buffer: []u8) JournalError![]con
     try cursor.writeBool(record.audio_playing);
     try cursor.writeBool(record.audio_buffering);
     try cursor.writeBytes(&record.audio_bands);
+    // v7: image terminals — outcome, decoded dimensions, and the blob
+    // store content address of the journaled source bytes.
+    try cursor.writeEnum(record.image_outcome);
+    try cursor.writeInt(u64, record.image_width);
+    try cursor.writeInt(u64, record.image_height);
+    try cursor.writeBytes(&record.image_blob_hash);
+    try cursor.writeInt(u64, record.image_blob_len);
     return buffer[0..cursor.len];
 }
 
@@ -864,6 +906,12 @@ pub fn decodeEffect(bytes: []const u8) JournalError!EffectResultRecord {
         .audio_buffering = try cursor.readBool(),
     };
     @memcpy(&record.audio_bands, try cursor.readBytes(record.audio_bands.len));
+    // v7: image terminals.
+    record.image_outcome = try cursor.readEnum(runtime_effects.EffectImageOutcome);
+    record.image_width = try cursor.readInt(u64);
+    record.image_height = try cursor.readInt(u64);
+    @memcpy(&record.image_blob_hash, try cursor.readBytes(record.image_blob_hash.len));
+    record.image_blob_len = try cursor.readInt(u64);
     if (!cursor.done()) return error.JournalCorrupt;
     return record;
 }
@@ -1067,7 +1115,7 @@ pub const Reader = struct {
 pub fn describeError(err: JournalError) []const u8 {
     return switch (err) {
         error.JournalBadMagic => "not a session journal (bad magic) - record one with NATIVE_SDK_SESSION_RECORD=<path>",
-        error.JournalUnsupportedVersion => "journal format version differs from this build - re-record the session with the same build that replays it",
+        error.JournalUnsupportedVersion => std.fmt.comptimePrint("journal format version differs from the v{d} this build reads and writes - re-record the session with the same build that replays it", .{format_version}),
         error.JournalTruncated => "journal ends mid-record (the recording was cut off) - re-record, and keep the app running until it exits cleanly",
         error.JournalCorrupt => "journal payload does not decode (damaged or hand-edited bytes)",
         error.JournalRecordOverBudget => "journal claims a record beyond max_session_record_bytes - the file is damaged or hostile",
@@ -1125,6 +1173,22 @@ test "event codec round-trips every payload variant" {
         } });
         try testing.expectEqualStrings("settings", decoded.window_frame_changed.label);
         try testing.expect(!decoded.window_frame_changed.open);
+        try testing.expect(!decoded.window_frame_changed.hidden);
+    }
+    {
+        // v6: a policy-hide keeps the window alive (`open` true) and
+        // rides the `hidden` flag — both must survive the round trip.
+        const decoded = try roundTripEvent(.{ .window_frame_changed = .{
+            .id = 1,
+            .label = "main",
+            .title = "Player",
+            .frame = geometry.RectF.init(0, 0, 480, 360),
+            .open = true,
+            .focused = false,
+            .hidden = true,
+        } });
+        try testing.expect(decoded.window_frame_changed.open);
+        try testing.expect(decoded.window_frame_changed.hidden);
     }
     {
         const decoded = try roundTripEvent(.{ .bridge_message = .{
@@ -1225,6 +1289,26 @@ test "event codec round-trips every payload variant" {
         try testing.expectEqualStrings("7", decoded.gpu_surface_input.text);
         try testing.expectEqual(@as(?usize, 3), decoded.gpu_surface_input.composition_cursor);
         try testing.expect(decoded.gpu_surface_input.modifiers.control);
+        try testing.expectEqual(@as(f32, 0), decoded.gpu_surface_input.scale);
+    }
+    {
+        // v5: pinch records carry the magnification delta and the
+        // gesture kinds appended at codes 12-14.
+        const decoded = try roundTripEvent(.{ .gpu_surface_input = .{
+            .label = "timeline-canvas",
+            .kind = .pinch_change,
+            .timestamp_ns = 6,
+            .x = 160,
+            .y = 120,
+            .scale = 0.25,
+        } });
+        try testing.expectEqual(platform.GpuSurfaceInputKind.pinch_change, decoded.gpu_surface_input.kind);
+        try testing.expectEqual(@as(f32, 0.25), decoded.gpu_surface_input.scale);
+        try testing.expectEqual(@as(f32, 160), decoded.gpu_surface_input.x);
+        const begin = try roundTripEvent(.{ .gpu_surface_input = .{ .label = "timeline-canvas", .kind = .pinch_begin } });
+        try testing.expectEqual(platform.GpuSurfaceInputKind.pinch_begin, begin.gpu_surface_input.kind);
+        const end = try roundTripEvent(.{ .gpu_surface_input = .{ .label = "timeline-canvas", .kind = .pinch_end } });
+        try testing.expectEqual(platform.GpuSurfaceInputKind.pinch_end, end.gpu_surface_input.kind);
     }
     {
         const decoded = try roundTripEvent(.{ .widget_accessibility_action = .{
@@ -1435,6 +1519,25 @@ test "reader refuses bad magic and version skew" {
     @memcpy(skewed[0..len], buffer[0..len]);
     std.mem.writeInt(u32, skewed[magic.len..][0..4], format_version + 1, .little);
     try testing.expectError(error.JournalUnsupportedVersion, Reader.init(skewed[0..len]));
+    // Older journals are refused the same way — and, symmetrically, a
+    // reader built before a version bump refuses a NEWER journal at the
+    // preamble instead of reporting an unknown payload code as
+    // corruption (the v4 bump's reason: v3 readers would have called a
+    // journaled composition verb code corrupt).
+    std.mem.writeInt(u32, skewed[magic.len..][0..4], format_version - 1, .little);
+    try testing.expectError(error.JournalUnsupportedVersion, Reader.init(skewed[0..len]));
+    // A concrete v6 journal (the version main ships, without the image
+    // fields on effect records) is version skew, never corruption: the
+    // preamble gate must fire before any record layout is consulted.
+    var v6_preamble: [preamble_len]u8 = undefined;
+    @memcpy(v6_preamble[0..magic.len], magic);
+    std.mem.writeInt(u32, v6_preamble[magic.len..][0..4], 6, .little);
+    try testing.expectError(error.JournalUnsupportedVersion, Reader.init(&v6_preamble));
+    // The teaching names the version this build speaks, so the reader of
+    // the error can see the skew rather than suspect file damage.
+    const teaching = describeError(error.JournalUnsupportedVersion);
+    try testing.expect(std.mem.indexOf(u8, teaching, "v7") != null);
+    try testing.expect(std.mem.indexOf(u8, teaching, "re-record") != null);
 }
 
 test "reader fails loudly on truncation at every boundary" {

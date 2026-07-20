@@ -96,12 +96,16 @@ fn warnTextSizeKind(kind: WidgetKind, size: canvas.WidgetSize) void {
 /// (`automate screenshot`), mobile embeds, provider-less measurement.
 /// Markup literals get the same lesson as a validation error; this
 /// diagnostic is the net for DYNAMIC strings (model-derived text
-/// reaches no static check) and Zig-authored literals. Logs the first
-/// uncovered codepoint per text run and keeps building — live macOS
-/// rendering falls back through CoreText, so this must never fail an
-/// app, and it logs at .debug (the `logAxisChildrenOverflow`
-/// precedent) because a .warn inside a test-built view would fail the
-/// whole suite for a rendering nit.
+/// reaches no static check) and Zig-authored literals. The check
+/// knows only bundled coverage — a builder has no view of the
+/// runtime's font registry — so a run whose tokens point at a
+/// registered face covering the codepoint renders real glyphs and
+/// still logs here; that imprecision is one reason this logs at
+/// .debug. Logs the first uncovered codepoint per text run and keeps
+/// building — live macOS rendering falls back through CoreText, so
+/// this must never fail an app, and .debug (the
+/// `logAxisChildrenOverflow` precedent) because a .warn inside a
+/// test-built view would fail the whole suite for a rendering nit.
 fn warnUncoveredText(kind: WidgetKind, text: []const u8) void {
     if (builtin.mode != .Debug) return;
     var index: usize = 0;
@@ -111,7 +115,7 @@ fn warnUncoveredText(kind: WidgetKind, text: []const u8) void {
         const codepoint = std.unicode.utf8Decode(text[index .. index + len]) catch return;
         if (codepoint >= 0x20 and codepoint != 0x7F and !font_coverage.covers(codepoint)) {
             ui_log.debug(
-                "{s} text contains \"{s}\" (U+{X:0>4}), outside the bundled font's coverage - it renders as a tofu box on the reference/screenshot and mobile paths; use a vector icon (icon option, <icon name>) or plain words",
+                "{s} text contains \"{s}\" (U+{X:0>4}), outside the bundled font's coverage - it renders as a tofu box on the reference/screenshot and mobile paths unless a registered font covers it; register a font (UiApp Options.fonts), use a vector icon (icon option, <icon name>), or plain words",
                 .{ @tagName(kind), text[index .. index + len], codepoint },
             );
             return;
@@ -455,7 +459,12 @@ pub fn Ui(comptime Msg: type) type {
             /// app registered at runtime (`Runtime.registerCanvasImage`,
             /// `fx.registerImageBytes`). 0 — the "no image" sentinel —
             /// keeps the widget on its non-image rendering (an avatar
-            /// falls back to initials).
+            /// falls back to initials). For `media_surface` this same
+            /// channel carries the SURFACE id its producer targets
+            /// (`Runtime.acquireMediaSurfaceProducer`, markup
+            /// `surface={binding}`) — the identical model-owned-u64
+            /// shape, one bit of the id space apart (see
+            /// `canvas.media_surface_image_id_bit`).
             image: canvas.ImageId = 0,
             /// Vector icon name drawn inside icon-bearing controls
             /// (`button`, `toggle_button`, `icon_button`, `list_item`,
@@ -598,6 +607,17 @@ pub fn Ui(comptime Msg: type) type {
             /// Negative (the default) declares no origin. Only
             /// meaningful with a nonzero `resize_duration`.
             resize_origin: f32 = -1,
+            /// Hover-intent show delay for an ANCHORED tooltip (markup
+            /// `tooltip-delay`), in milliseconds: the runtime shows the
+            /// tooltip only after its trigger has been hovered this
+            /// long on the recorded frame clock. 0 shows the instant
+            /// the trigger is hovered. Negative (the default) follows
+            /// the token default
+            /// (`ControlMetricTokens.tooltip_show_delay_ms`). Only
+            /// meaningful on a tooltip with `anchor` — the markup
+            /// validator rejects it anywhere else as silently-inert
+            /// data.
+            tooltip_delay: i32 = -1,
             style: canvas.WidgetStyle = .{},
             /// Named token references resolved against design tokens in
             /// `finalizeWithTokens`; explicit `style` values win.
@@ -1143,13 +1163,34 @@ pub fn Ui(comptime Msg: type) type {
                     if (self.msgFor(target_id, .submit)) |msg| return msg;
                 }
                 if (isTextEntryWidget(widget) and !widget.state.disabled) {
-                    // The textarea newline mapping resolves BEFORE the
-                    // generic key mapping (which has no Enter case), so
-                    // the model's `on_input` hears the same newline the
-                    // runtime applied to the retained text.
-                    const edit = canvas.widgetKeyboardNewlineTextEditEvent(widget.kind, keyboard) orelse keyboard.textEditEvent();
+                    // Events routed through the runtime arrive with the
+                    // edit the retained editor actually applied STAMPED
+                    // onto `keyboard.edit` (the runtime's one derivation
+                    // seam — Escape's search-field clear, composition
+                    // cancels, and clipboard edits all ride it), and
+                    // `textEditEvent()` returns the stamp first. The
+                    // local derivation below is the fallback for events
+                    // that never crossed the runtime (direct Tree
+                    // consumers, tests); the textarea newline mapping
+                    // resolves BEFORE it because the generic key mapping
+                    // has no Enter case.
+                    const edit = if (keyboard.edit != null)
+                        keyboard.edit
+                    else
+                        canvas.widgetKeyboardNewlineTextEditEvent(widget.kind, keyboard) orelse keyboard.textEditEvent();
                     if (edit) |text_edit| {
-                        if (self.msgForTextEdit(target_id, text_edit)) |msg| return msg;
+                        // Single-line kinds sanitize the edit with the
+                        // SAME rule the runtime seam applies before
+                        // stamping (strip line breaks; suppress inserts
+                        // that strip to nothing), so the fallback
+                        // derivation for events that never crossed the
+                        // runtime can never feed a model mirror bytes
+                        // the retained editor would refuse. Stamped
+                        // edits are already sanitized and pass through
+                        // untouched.
+                        if (canvas.sanitizedSingleLineTextInputEvent(widget.kind, text_edit)) |sanitized| {
+                            if (self.msgForTextEdit(target_id, sanitized)) |msg| return msg;
+                        }
                     }
                 }
                 return null;
@@ -1703,6 +1744,23 @@ pub fn Ui(comptime Msg: type) type {
         /// unregistered).
         pub fn image(self: *Self, options: ElementOptions) Node {
             return self.el(.image, options, .{});
+        }
+
+        /// The media surface leaf (markup `<media-surface surface={id}>`):
+        /// composites a texture PRODUCED OUTSIDE the widget tree — a
+        /// video decoder, a camera pipeline, an external renderer —
+        /// into the layout like any widget. `options.image` carries the
+        /// SURFACE id the producer targets
+        /// (`Runtime.acquireMediaSurfaceProducer`), a model-owned u64 in
+        /// the ImageId value space; 0 draws nothing (the image-leaf
+        /// convention). Until the first producer frame arrives, live
+        /// hosts show the surface's deterministic id-derived placeholder
+        /// — which is also ALL the reference renderer (goldens,
+        /// screenshots, replay pixel marks) ever shows, because texture
+        /// contents are presentation chrome by policy. Size it like an
+        /// image: definite width/height or flex grow (no intrinsic size).
+        pub fn mediaSurface(self: *Self, options: ElementOptions) Node {
+            return self.el(.media_surface, options, .{});
         }
 
         /// A built-in vector icon leaf: `name` is one of
@@ -2687,6 +2745,7 @@ pub fn Ui(comptime Msg: type) type {
                 .resize_duration_ms = options.resize_duration,
                 .resize_easing = options.resize_easing,
                 .resize_origin = options.resize_origin,
+                .tooltip_delay_ms = options.tooltip_delay,
             };
             applyKindDefaultLayout(kind, options, &widget.layout);
             return widget;

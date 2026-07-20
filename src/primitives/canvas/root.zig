@@ -58,6 +58,28 @@ pub const ObjectId = u64;
 pub const ImageId = u64;
 pub const FontId = u64;
 
+/// Reserved namespace bit for MEDIA-SURFACE textures inside the ImageId
+/// value space: a media surface bound to `surface_id` composites the
+/// texture registered under `surface_id | media_surface_image_id_bit`,
+/// so producer-pushed textures and app-registered canvas images can
+/// never collide in the one flat id space draw commands reference.
+/// Surface ids and registered canvas image ids must both stay BELOW the
+/// bit — `Runtime.acquireMediaSurfaceProducer` and
+/// `Runtime.registerCanvasImage` reject ids with it set, loudly.
+pub const media_surface_image_id_bit: ImageId = 1 << 63;
+
+/// The texture image id a media surface's draw command references for a
+/// bound surface id (see `media_surface_image_id_bit`).
+pub fn mediaSurfaceTextureImageId(surface_id: u64) ImageId {
+    return surface_id | media_surface_image_id_bit;
+}
+
+/// The media surface's deterministic id-derived placeholder color
+/// (widget_render.zig): what the reference renderer — goldens,
+/// screenshots, replay pixel marks — shows for a bound surface, live
+/// texture or not. Exported so tests pin the placeholder policy.
+pub const mediaSurfacePlaceholderColor = @import("widget_render.zig").mediaSurfacePlaceholderColor;
+
 pub const default_sans_font_id: FontId = 1;
 pub const default_mono_font_id: FontId = 2;
 // Reserved sans variant ids for inline span styling. The deterministic
@@ -172,6 +194,7 @@ pub const CommandRef = command_model.CommandRef;
 pub const DiffKind = command_model.DiffKind;
 pub const DiffChange = command_model.DiffChange;
 pub const Builder = command_model.Builder;
+pub const max_display_list_text_bytes = command_model.max_display_list_text_bytes;
 
 // Canvas render data and cache plans live in `render.zig`; root keeps the public API stable.
 pub const max_render_state_stack = render_model.max_render_state_stack;
@@ -371,6 +394,7 @@ pub const ControlVisualTokenOverrides = token_model.ControlVisualTokenOverrides;
 pub const ControlTokenOverrides = token_model.ControlTokenOverrides;
 pub const DesignTokenOverrides = token_model.DesignTokenOverrides;
 pub const accentOverrides = token_model.accentOverrides;
+pub const accentFocusRing = token_model.accentFocusRing;
 pub const DesignTokens = token_model.DesignTokens;
 
 // Canvas widget model and built-in factories live in `widgets.zig`; root keeps the public API stable.
@@ -565,6 +589,8 @@ pub const WidgetInvalidation = event_model.WidgetInvalidation;
 pub const WidgetClipboardAction = event_model.WidgetClipboardAction;
 pub const widgetKeyboardClipboardAction = event_model.widgetKeyboardClipboardAction;
 pub const widgetKeyboardNewlineTextEditEvent = event_model.widgetKeyboardNewlineTextEditEvent;
+pub const widgetKindSingleLineTextEntry = event_model.widgetKindSingleLineTextEntry;
+pub const sanitizedSingleLineTextInputEvent = event_model.sanitizedSingleLineTextInputEvent;
 pub const widgetKeyboardControlIntent = event_model.widgetKeyboardControlIntent;
 pub const semanticActions = event_model.semanticActions;
 pub const widgetSemanticControlIntent = event_model.widgetSemanticControlIntent;

@@ -405,6 +405,21 @@ fn CompiledMarkupEngine(comptime ModelT: type, comptime MsgT: type, comptime res
                     }
                     if (pane_count != 2) fail(node, markup.split_children_message);
                 }
+                // Interpreter parity: the image leaf's static shape.
+                // Without its id binding the leaf can never draw —
+                // statically dead markup, a compile error here too. And
+                // it takes no children at all (icon's leaf policy): the
+                // check reads the ORIGINAL node, so an extracted
+                // context-menu still counts as a child exactly like the
+                // validator's raw-node check.
+                if (kind == .image) {
+                    if (node.attr("image") == null) {
+                        fail(node, markup.image_missing_image_message);
+                    }
+                    if (node.children.len > 0) {
+                        fail(node, markup.image_children_message);
+                    }
+                }
                 // Interpreter parity: the a11y lint's error half — an
                 // unnamed interactive control or a misused role ships a
                 // view a screen reader user cannot operate, so it is a
@@ -1589,6 +1604,8 @@ fn CompiledMarkupEngine(comptime ModelT: type, comptime MsgT: type, comptime res
                     };
                 } else if (comptime std.mem.eql(u8, attribute.name, "image")) {
                     applyImageAttr(node, attribute.value, entries, ui, model, scope, options);
+                } else if (comptime std.mem.eql(u8, attribute.name, "surface")) {
+                    applySurfaceAttr(node, attribute.value, entries, ui, model, scope, options);
                 } else if (comptime std.mem.eql(u8, attribute.name, "name")) {
                     // Consumed by the icon branch in buildElement; a
                     // compile error on any other element (interpreter and
@@ -1654,20 +1671,47 @@ fn CompiledMarkupEngine(comptime ModelT: type, comptime MsgT: type, comptime res
         }
 
         /// Comptime mirror of the interpreter's `applyImageAttr`:
-        /// `image="{binding}"` on avatar resolves to a `u64` ImageId the
-        /// app registered at runtime — avatar-only, binding-only, and the
-        /// binding must produce an integer, all checked at comptime with
-        /// the interpreter's messages.
+        /// `image="{binding}"` on avatar and image resolves to a `u64`
+        /// ImageId the app registered at runtime — binding-only, and
+        /// the binding must produce an integer, all checked at comptime
+        /// with the interpreter's messages.
         fn applyImageAttr(comptime node: markup.MarkupNode, comptime raw: []const u8, comptime entries: []const ScopeEntry, ui: *Ui, model: *const ModelT, scope: anytype, options: *Ui.ElementOptions) void {
             comptime {
-                if (!std.mem.eql(u8, node.name, "avatar")) fail(node, markup.avatar_image_element_message);
-                const expression = markup.parseAttrExpression(raw) orelse fail(node, markup.avatar_image_message);
-                if (expression != .binding) fail(node, markup.avatar_image_message);
+                if (!std.mem.eql(u8, node.name, "avatar") and !std.mem.eql(u8, node.name, "image")) fail(node, markup.image_binding_element_message);
+                const expression = markup.parseAttrExpression(raw) orelse fail(node, markup.image_binding_message);
+                if (expression != .binding) fail(node, markup.image_binding_message);
             }
             const path = comptime markup.parseAttrExpression(raw).?.binding;
-            comptime requireVariant(pathVariant(node, entries, path, true), &.{.integer}, node, markup.avatar_image_message);
+            comptime requireVariant(pathVariant(node, entries, path, true), &.{.integer}, node, markup.image_binding_message);
+            // Range-checked before the u64 cast (the interpreter fails
+            // the same way): a signed model field (`image: i64 = -1`)
+            // can deliver a negative — fail the build, never trap.
             options.image = switch (bindingValue(node, entries, path, ui, model, scope, true)) {
-                .integer => |int| @intCast(int),
+                .integer => |int| if (int < 0) runtimeFail(canvas.ImageId, ui) else @intCast(int),
+                else => runtimeFail(canvas.ImageId, ui),
+            };
+        }
+
+        /// Comptime mirror of the interpreter's `applySurfaceAttr`:
+        /// `surface="{binding}"` on media-surface resolves to the
+        /// model-owned u64 surface id a producer targets —
+        /// media-surface-only, binding-only, integer-valued, all checked
+        /// at comptime with the interpreter's messages. The id rides
+        /// `options.image` into `Widget.image_id`, the media surface's
+        /// surface-id channel.
+        fn applySurfaceAttr(comptime node: markup.MarkupNode, comptime raw: []const u8, comptime entries: []const ScopeEntry, ui: *Ui, model: *const ModelT, scope: anytype, options: *Ui.ElementOptions) void {
+            comptime {
+                if (!std.mem.eql(u8, node.name, "media-surface")) fail(node, markup.media_surface_surface_element_message);
+                const expression = markup.parseAttrExpression(raw) orelse fail(node, markup.media_surface_surface_message);
+                if (expression != .binding) fail(node, markup.media_surface_surface_message);
+            }
+            const path = comptime markup.parseAttrExpression(raw).?.binding;
+            comptime requireVariant(pathVariant(node, entries, path, true), &.{.integer}, node, markup.media_surface_surface_message);
+            // Range-checked before the u64 cast (the interpreter fails
+            // the same way): a signed model field (`surface: i64 = -1`)
+            // can deliver a negative — fail the build, never trap.
+            options.image = switch (bindingValue(node, entries, path, ui, model, scope, true)) {
+                .integer => |int| if (int < 0) runtimeFail(canvas.ImageId, ui) else @intCast(int),
                 else => runtimeFail(canvas.ImageId, ui),
             };
         }
@@ -1732,8 +1776,16 @@ fn CompiledMarkupEngine(comptime ModelT: type, comptime MsgT: type, comptime res
                 .optional => @field(options, zig_field) = evalExpr(node, entries, raw, ui, model, scope).truthy(),
                 .int => {
                     comptime requireVariant(variant, &.{.integer}, node, "expected a whole number");
+                    // Range-checked against the field's own integer type
+                    // before the cast (the grid-lines pattern; the
+                    // interpreter fails the same way): expression values
+                    // are i64, so a literal or model binding can deliver
+                    // 2147483648 to the i32 tooltip-delay — an unchecked
+                    // @intCast TRAPPED on it instead of failing the
+                    // build. The field type is the honest upper bound;
+                    // no semantic cap is invented on top of it.
                     @field(options, zig_field) = switch (evalExpr(node, entries, raw, ui, model, scope)) {
-                        .integer => |int| if (int < 0) runtimeFail(FieldType, ui) else @intCast(int),
+                        .integer => |int| if (int < 0 or int > std.math.maxInt(FieldType)) runtimeFail(FieldType, ui) else @intCast(int),
                         else => runtimeFail(FieldType, ui),
                     };
                 },
@@ -1770,7 +1822,10 @@ fn CompiledMarkupEngine(comptime ModelT: type, comptime MsgT: type, comptime res
 
         fn uiKeyFromValue(value: Value, ui: *Ui) canvas.UiKey {
             return switch (value) {
-                .integer => |int| canvas.uiKey(@as(u64, @intCast(int))),
+                // Keys are identity, not quantities: a negative integer
+                // id maps bijectively into the u64 key space (the
+                // interpreter's itemKey/attrKey rule), never a trap.
+                .integer => |int| canvas.uiKey(@as(u64, @bitCast(int))),
                 .string => |text| canvas.uiKey(text),
                 else => blk: {
                     ui.failed = true;
@@ -1969,8 +2024,13 @@ fn CompiledMarkupEngine(comptime ModelT: type, comptime MsgT: type, comptime res
             switch (comptime @typeInfo(T)) {
                 .int => {
                     comptime requireVariant(variant, &.{.integer}, node, "payload type does not match the message");
+                    // Range-checked against the payload's own integer
+                    // type before the cast (the interpreter fails the
+                    // same way): a binding's i64 can deliver a negative
+                    // to an unsigned payload or overflow a small one.
+                    // Signed payloads keep their negative range.
                     return switch (value) {
-                        .integer => |int| @intCast(int),
+                        .integer => |int| if (int < std.math.minInt(T) or int > std.math.maxInt(T)) runtimeFail(T, ui) else @intCast(int),
                         else => runtimeFail(T, ui),
                     };
                 },

@@ -398,6 +398,23 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
                 }
                 if (pane_count != 2) return self.failNode(node, markup.split_children_message);
             }
+            // The image leaf's static shape, mirroring the validator and
+            // the compiled engine's compile error. Without its id binding
+            // the leaf can never draw - statically dead markup, refused
+            // here too so markup that skipped validation (hot reload)
+            // fails the build instead of silently rendering nothing. And
+            // it takes no children at all (icon's leaf policy): checked
+            // on the ORIGINAL node, so an extracted context-menu still
+            // counts as a child exactly like the validator's raw-node
+            // check.
+            if (kind == .image) {
+                if (node.attr("image") == null) {
+                    return self.failNode(node, markup.image_missing_image_message);
+                }
+                if (node.children.len > 0) {
+                    return self.failNode(node, markup.image_children_message);
+                }
+            }
             // The a11y lint's error half: an unnamed interactive control
             // or a misused role ships a view a screen reader user cannot
             // operate, so it fails the build like any other markup
@@ -1449,7 +1466,11 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
                 return self.failKey(node, "key does not name a field on the item");
             };
             return switch (value) {
-                .integer => |int| canvas.uiKey(@as(u64, @intCast(int))),
+                // Keys are identity, not quantities: a negative integer
+                // id (an i64 database id, a -1 sentinel) is a distinct,
+                // legitimate identity, so it maps bijectively into the
+                // u64 key space instead of trapping in a signed cast.
+                .integer => |int| canvas.uiKey(@as(u64, @bitCast(int))),
                 .string => |text| canvas.uiKey(text),
                 else => self.failKey(node, "key fields must be integers or strings"),
             };
@@ -1493,6 +1514,10 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
                 }
                 if (std.mem.eql(u8, attribute.name, "image")) {
                     try self.applyImageAttr(scope, node, options, attribute);
+                    continue;
+                }
+                if (std.mem.eql(u8, attribute.name, "surface")) {
+                    try self.applySurfaceAttr(scope, node, options, attribute);
                     continue;
                 }
                 if (std.mem.eql(u8, attribute.name, "name")) {
@@ -1559,22 +1584,53 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
             };
         }
 
-        /// `image="{binding}"` on avatar: one binding producing a `u64`
-        /// `canvas.ImageId` the app registered at runtime
-        /// (`fx.registerImageBytes`) — the id is model data, never a
-        /// markup literal, and 0 keeps the initials fallback. Scoped to
-        /// avatar; the other image-bearing widgets (image, icon,
-        /// icon-button) stay Zig views.
+        /// `image="{binding}"` on avatar and image: one binding
+        /// producing a `u64` `canvas.ImageId` the app registered at
+        /// runtime (`Cmd.imageLoad`, `fx.loadImage`,
+        /// `fx.registerImageBytes`) — the id is model data, never a
+        /// markup literal, and 0 draws nothing (an avatar keeps its
+        /// initials fallback). The remaining image-bearing widget
+        /// (icon-button) stays a Zig view.
         fn applyImageAttr(self: *Self, scope: *Scope, node: markup.MarkupNode, options: *Ui.ElementOptions, attribute: markup.MarkupAttr) BuildError!void {
-            if (!std.mem.eql(u8, node.name, "avatar")) {
-                return self.failVoid(node, markup.avatar_image_element_message);
+            if (!std.mem.eql(u8, node.name, "avatar") and !std.mem.eql(u8, node.name, "image")) {
+                return self.failVoid(node, markup.image_binding_element_message);
             }
             const typed = markup.attrTyped(attribute);
-            if (typed != .binding) return self.failVoid(node, markup.avatar_image_message);
+            if (typed != .binding) return self.failVoid(node, markup.image_binding_message);
             const value = try self.evalBinding(scope, node, typed.binding, true);
+            // Range-checked before the u64 cast: expression values are
+            // i64, so a signed model field (`image: i64 = -1`) can
+            // deliver a negative — the teaching failure, never a trap.
             options.image = switch (value) {
-                .integer => |int| @intCast(int),
-                else => return self.failVoid(node, markup.avatar_image_message),
+                .integer => |int| if (int < 0)
+                    return self.failVoid(node, markup.image_binding_message)
+                else
+                    @intCast(int),
+                else => return self.failVoid(node, markup.image_binding_message),
+            };
+        }
+
+        /// `surface="{binding}"` on media-surface: the model-owned u64
+        /// surface id a producer targets — media-surface-only,
+        /// binding-only, integer-valued (the runtime-image-id grammar
+        /// exactly). The id rides `options.image` into
+        /// `Widget.image_id`, the media surface's surface-id channel.
+        fn applySurfaceAttr(self: *Self, scope: *Scope, node: markup.MarkupNode, options: *Ui.ElementOptions, attribute: markup.MarkupAttr) BuildError!void {
+            if (!std.mem.eql(u8, node.name, "media-surface")) {
+                return self.failVoid(node, markup.media_surface_surface_element_message);
+            }
+            const typed = markup.attrTyped(attribute);
+            if (typed != .binding) return self.failVoid(node, markup.media_surface_surface_message);
+            const value = try self.evalBinding(scope, node, typed.binding, true);
+            // Range-checked before the u64 cast: expression values are
+            // i64, so a signed model field (`surface: i64 = -1`) can
+            // deliver a negative — the teaching failure, never a trap.
+            options.image = switch (value) {
+                .integer => |int| if (int < 0)
+                    return self.failVoid(node, markup.media_surface_surface_message)
+                else
+                    @intCast(int),
+                else => return self.failVoid(node, markup.media_surface_surface_message),
             };
         }
 
@@ -1666,8 +1722,17 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
                 // Optional bools (`expanded`): the attribute's PRESENCE
                 // makes the state non-null; the value sets it.
                 .optional => @field(options, field) = value.truthy(),
+                // Range-checked against the FIELD's own integer type
+                // before the cast (the grid-lines teaching, generalized):
+                // expression values are i64, so a literal or model
+                // binding can deliver 2147483648 to the i32
+                // tooltip-delay — an unchecked @intCast TRAPPED on it
+                // instead of failing the build. The field type is the
+                // honest upper bound: no semantic millisecond cap is
+                // invented on top of it, matching resize-duration, whose
+                // only bound is likewise its u32.
                 .int => @field(options, field) = switch (value) {
-                    .integer => |int| if (int < 0)
+                    .integer => |int| if (int < 0 or int > std.math.maxInt(FieldType))
                         return self.failVoid(node, "expected a non-negative whole number")
                     else
                         @intCast(int),
@@ -1693,7 +1758,9 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
         fn attrKey(self: *Self, scope: *Scope, node: markup.MarkupNode, attribute: markup.MarkupAttr) BuildError!canvas.UiKey {
             const value = try self.evalAttrExpression(scope, node, attribute);
             return switch (value) {
-                .integer => |int| canvas.uiKey(@as(u64, @intCast(int))),
+                // Bijective like itemKey: a negative integer key is a
+                // distinct identity, never a trap.
+                .integer => |int| canvas.uiKey(@as(u64, @bitCast(int))),
                 .string => |text| canvas.uiKey(text),
                 else => self.failKey(node, "keys must be integers or strings"),
             };
@@ -1797,8 +1864,17 @@ pub fn MarkupView(comptime ModelT: type, comptime MsgT: type) type {
 
         fn coerce(self: *Self, comptime T: type, node: markup.MarkupNode, value: Value) BuildError!T {
             return switch (@typeInfo(T)) {
+                // Range-checked against the payload's own integer type
+                // before the cast (the option-attribute pattern): a
+                // binding's i64 can deliver a negative to an unsigned
+                // payload or overflow a small one — the teaching
+                // failure, never a trap. Signed payloads keep their
+                // negative range (minInt is the honest lower bound).
                 .int => switch (value) {
-                    .integer => |int| @intCast(int),
+                    .integer => |int| if (int < std.math.minInt(T) or int > std.math.maxInt(T))
+                        self.failCoerce(T, node)
+                    else
+                        @intCast(int),
                     else => self.failCoerce(T, node),
                 },
                 .float => switch (value) {

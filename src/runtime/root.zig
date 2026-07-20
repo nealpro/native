@@ -98,6 +98,12 @@ pub const EffectAudioEventKind = runtime_effects.EffectAudioEventKind;
 pub const EffectAudioSource = runtime_effects.EffectAudioSource;
 pub const audioCachePath = runtime_effects.audioCachePath;
 pub const max_effect_audio_path_bytes = runtime_effects.max_effect_audio_path_bytes;
+pub const EffectImageResult = runtime_effects.EffectImageResult;
+pub const EffectImageOutcome = runtime_effects.EffectImageOutcome;
+pub const imageCachePath = runtime_effects.imageCachePath;
+pub const max_effect_image_path_bytes = runtime_effects.max_effect_image_path_bytes;
+pub const max_effect_image_bytes = runtime_effects.max_effect_image_bytes;
+pub const effect_image_blob_hash_len = runtime_effects.effect_image_blob_hash_len;
 pub const EffectHostResult = runtime_effects.EffectHostResult;
 pub const HostCallBinding = runtime_effects.HostCallBinding;
 pub const max_effect_host_name_bytes = runtime_effects.max_effect_host_name_bytes;
@@ -120,9 +126,14 @@ pub const TsUiApp = runtime_ts_ui_app.TsUiApp;
 const runtime_session_journal = @import("session_journal.zig");
 const runtime_session_record = @import("session_record.zig");
 const runtime_session_replay = @import("session_replay.zig");
+const runtime_session_blobs = @import("session_blobs.zig");
 pub const session_journal = runtime_session_journal;
+pub const session_blobs = runtime_session_blobs;
 pub const SessionRecorder = runtime_session_record.SessionRecorder;
 pub const SessionRecorderSink = runtime_session_record.RecorderSink;
+pub const SessionBlobSink = runtime_session_blobs.SessionBlobSink;
+pub const SessionBlobSource = runtime_session_blobs.SessionBlobSource;
+pub const SessionBlobDirStore = runtime_session_blobs.DirBlobStore;
 pub const SessionHeader = runtime_session_journal.Header;
 pub const sessionHeaderNow = runtime_session_record.headerNow;
 pub const sessionPlatformName = runtime_session_replay.currentPlatformName;
@@ -153,6 +164,15 @@ const runtime_canvas_images = @import("canvas_images.zig");
 pub const RegisteredCanvasImage = runtime_canvas_images.RegisteredCanvasImage;
 pub const max_registered_canvas_images = runtime_canvas_images.max_registered_canvas_images;
 pub const max_registered_canvas_image_pixel_bytes = runtime_canvas_images.max_registered_canvas_image_pixel_bytes;
+
+// The media-surface producer channel (media_surface.zig): the handle
+// type `Runtime.acquireMediaSurfaceProducer` returns rides the public
+// root so producer callbacks can be TYPED (the docs' mpv recipe takes a
+// `MediaSurfaceProducer` parameter), alongside the channel budgets.
+const runtime_media_surface = @import("media_surface.zig");
+pub const MediaSurfaceProducer = runtime_media_surface.MediaSurfaceProducer;
+pub const max_media_surface_channels = runtime_media_surface.max_media_surface_channels;
+pub const max_media_surface_pixel_bytes = runtime_media_surface.max_media_surface_pixel_bytes;
 
 const runtime_canvas_fonts = @import("canvas_fonts.zig");
 pub const max_registered_canvas_fonts = runtime_canvas_fonts.max_registered_canvas_fonts;

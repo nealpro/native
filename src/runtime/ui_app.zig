@@ -537,6 +537,26 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// can never steal typing — a fallback that yields to every
             /// consuming widget can carry them safely.
             on_key: ?*const fn (keyboard: canvas.WidgetKeyboardEvent) ?MsgT = null,
+            /// Optional mapping from trackpad pinch gestures into
+            /// messages — the app-level gesture channel (the `on_key`
+            /// shape). Pinch deliberately bypasses the widget pipeline:
+            /// it is a view-global gesture (timeline/canvas zoom is an
+            /// app-level concern), delivered phase-explicit (`begin`,
+            /// `change`, `end`) with the per-event magnification DELTA
+            /// on `change` — a MULTIPLICATIVE delta: the cumulative
+            /// gesture scale is the running product of `(1 + scale)`,
+            /// applied memorylessly (`zoom *= 1 + scale`); on macOS the
+            /// host forwards AppKit's raw `NSEvent.magnification`,
+            /// which IS that delta per the browser-engine convention
+            /// — and the pointer anchor in
+            /// view-local canvas points (`x`/`y`, the zoom-at-cursor
+            /// anchor). Every event names its source window and view
+            /// (`window_id`/`label`, the `on_frame` identity shape) —
+            /// view-local coordinates mean nothing without their view,
+            /// so multi-window apps tell pinches apart. Only hosts with
+            /// a pinch source emit these (macOS today); everywhere else
+            /// the channel simply never fires.
+            on_pinch: ?*const fn (pinch: platform.PinchEvent) ?MsgT = null,
             /// Optional mapping from runtime timer events (started via
             /// `runtime.startTimer`) into messages. Framework-reserved timer
             /// ids (>= `platform.reserved_timer_id_base`) are handled
@@ -719,6 +739,16 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
         /// register would then fail `FontIdInUse` and bury the real
         /// error).
         fonts_registered: bool = false,
+        /// The runtime's registered-font count the installed trees last
+        /// measured against. Registration is permanent with no
+        /// unregister, so the count IS the runtime's fonts generation:
+        /// a mismatch on a presented frame means a face joined the
+        /// registry AFTER the trees were built (late registration
+        /// through `runtime.registerCanvasFont` — `Options.fonts` lands
+        /// before the installing build), and every installed surface
+        /// must rebuild so layout re-measures with the new face
+        /// (`rebuildForRegisteredFonts`).
+        fonts_built_count: usize = 0,
         /// Exactly-once guard for `Options.init_fx`, independent of
         /// `installed` so a failed install rebuild cannot rerun it.
         init_fx_ran: bool = false,
@@ -1033,6 +1063,8 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 .context = runtime,
                 .close_fn = effectsCloseWindowByLabel,
                 .minimize_fn = effectsMinimizeWindowByLabel,
+                .show_fn = effectsShowWindowByLabel,
+                .quit_fn = effectsQuitApp,
             });
             if (runtime.options.session_recorder) |recorder| {
                 self.effects.bindJournal(recorder.effectJournal());
@@ -1070,6 +1102,23 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                     // envMsgs dispatch consumes the queue on the
                     // replayed installing frame (zero env reads).
                     .env => try self.effects.pushReplayEnv(record.stderr_tail, record.payload),
+                    // `.image` records deliver the RECORDED terminal
+                    // verbatim (byte-identical Msg stream on any host)
+                    // and re-register the journaled source bytes —
+                    // resolved from the blob store into `payload` by
+                    // the replayer — best-effort for presentation.
+                    // Loop-side validation rejections never reach here
+                    // (marked by `exit_reason == .rejected`, they
+                    // regenerate and are skipped); a worker-origin
+                    // `.rejected` terminal feeds like any failure class.
+                    .image => try self.effects.feedImageResult(
+                        record.key,
+                        record.image_outcome,
+                        record.image_width,
+                        record.image_height,
+                        record.status,
+                        record.payload,
+                    ),
                     // Spectrum records feed through the band-carrying
                     // helper so replay repaints identical bars; every
                     // other audio kind rides the plain shape.
@@ -1129,7 +1178,16 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             self.bindEffectsChannel(runtime);
             self.syncModel(runtime, self.canvas_window_id);
             var dispatched = false;
-            while (self.effects.takeMsg()) |msg| {
+            // One pass consumes only completions that existed when it
+            // began: a load started by an update handler in THIS pass
+            // that finishes while the pass still runs waits for the wake
+            // its producer already nudged. That keeps the session
+            // journal's event boundaries causal — every result recorded
+            // ahead of this wake's event record answers a request from
+            // an earlier dispatch, so replay's file-order feed always
+            // finds the parked request (see Effects.DrainBoundary).
+            var boundary = self.effects.drainBoundary();
+            while (self.effects.takeMsgWithin(&boundary)) |msg| {
                 self.applyMsg(msg);
                 dispatched = true;
             }
@@ -1190,8 +1248,13 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 // The manifest accent layers over the resolved pack —
                 // except under high contrast, where the pack's own loud
                 // register wins untouched (accessibility beats brand).
+                // The bundle takes the resolved scheme: the dark ring
+                // derives desaturated (canvas.accentFocusRing).
                 if (!self.system_appearance.high_contrast) {
-                    tokens = tokens.withOverrides(canvas.accentOverrides(accent));
+                    tokens = tokens.withOverrides(canvas.accentOverrides(accent, switch (self.system_appearance.color_scheme) {
+                        .light => .light,
+                        .dark => .dark,
+                    }));
                 }
             }
             tokens.pixel_snap.scale = self.pixel_snap_scale;
@@ -1225,14 +1288,20 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
         /// Whether a rebuild must push its tokens into the runtime's
         /// stored copy. Derived tokens can change with any model or
         /// appearance input, so they always re-emit. Static tokens are
-        /// fixed by the app, but the runtime stamps the surface scale
-        /// onto them (`effectiveTokens`), so a stored copy holding a
-        /// stale scale re-emits too — hairlines re-snap after a move
-        /// between monitors — while ordinary rebuilds keep skipping the
-        /// redundant emission.
+        /// fixed by the app, but the runtime stamps two live values onto
+        /// them: the surface scale (`effectiveTokens` — a stored copy
+        /// holding a stale scale re-emits so hairlines re-snap after a
+        /// move between monitors) and the text-measure provider
+        /// (`tokensWithTextMeasure` — the FIRST font registration binds
+        /// the runtime's font-aware provider on platforms without host
+        /// measurement, and a stored copy still measuring with the
+        /// estimator would keep display-list text layout on
+        /// pre-registration metrics). Ordinary rebuilds keep skipping
+        /// the redundant emission.
         fn rebuildEmitsTokens(self: *const Self, runtime: *Runtime, window_id: platform.WindowId, canvas_label: []const u8, tokens: canvas.DesignTokens) bool {
             if (self.derivesTokens()) return true;
             const stored = runtime.canvasWidgetDesignTokens(window_id, canvas_label) catch return true;
+            if (!std.meta.eql(stored.text_measure, tokens.text_measure)) return true;
             return stored.pixel_snap.scale != tokens.pixel_snap.scale;
         }
 
@@ -2765,6 +2834,10 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 .canvas_widget_change => |change_event| try self.handleWidgetChange(runtime, change_event),
                 .window_closed => |closed| try self.handleWindowClosed(runtime, closed),
                 .automation_provenance => |query| try self.handleProvenanceQuery(runtime, query),
+                // Raw gpu-surface input stays runtime-internal EXCEPT the
+                // pinch kinds, which surface through the app-level pinch
+                // channel (widget routing never claims a pinch).
+                .gpu_surface_input => |input_event| try self.handlePinch(runtime, input_event),
                 else => {},
             }
         }
@@ -2829,6 +2902,13 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                         error.FontParseFailed => ui_app_log.warn(
                             "font \"{s}\" (id {d}) failed to register: {s}",
                             .{ font.name, font.id, canvas.font_ttf.parseFailureReason(font.ttf) orelse "not a parseable TrueType face" },
+                        ),
+                        error.FontExceedsGlyphBudgets => if (canvas.font_ttf.declaredGlyphMaxima(font.ttf)) |maxima| ui_app_log.warn(
+                            "font \"{s}\" (id {d}) failed to register: its 'maxp' declares glyphs up to {d} points / {d} contours, flattened composites up to {d} points / {d} contours, with composites {d} deep of {d} components, beyond the outline budgets ({d} points, {d} contours, {d} composite points, {d} composite contours, {d} deep, {d} components — canvas.font_ttf); past-budget glyphs would render as block fallbacks, so registration refuses the face whole",
+                            .{ font.name, font.id, maxima.points, maxima.contours, maxima.composite_points, maxima.composite_contours, maxima.component_depth, maxima.component_elements, canvas.font_ttf.max_glyph_points, canvas.font_ttf.max_glyph_contours, canvas.font_ttf.max_composite_points, canvas.font_ttf.max_composite_contours, canvas.font_ttf.max_composite_depth, canvas.font_ttf.max_composite_components },
+                        ) else ui_app_log.warn(
+                            "font \"{s}\" (id {d}) failed to register: it declares glyph outlines denser than the renderer's budgets ({d} points / {d} contours per glyph — canvas.font_ttf), so its densest glyphs could not render as outlines",
+                            .{ font.name, font.id, canvas.font_ttf.max_glyph_points, canvas.font_ttf.max_glyph_contours },
                         ),
                         error.FontTooLarge => ui_app_log.warn(
                             "font \"{s}\" (id {d}) failed to register: the file is {d} bytes but the per-font budget is {d} bytes (canvas_limits.max_registered_canvas_font_bytes)",
@@ -2913,6 +2993,12 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                     _ = try runtime.emitCanvasWidgetDisplayList(frame_event.window_id, self.options.canvas_label, runtime.tokensWithTextMeasure(self.effectiveTokens()));
                 }
                 self.installed = true;
+                // The installing rebuild measured with everything the
+                // registry holds right now (declared fonts registered
+                // above, embedder registrations before install): adopt
+                // the count so only faces joining AFTER this build
+                // trigger the late-registration rebuild.
+                self.fonts_built_count = runtime.registeredCanvasFontCount();
                 self.startMarkupWatch(runtime);
                 self.installStatusItem(runtime);
             } else if (@abs(self.pixel_snap_scale - scale) > 0.001) {
@@ -2941,6 +3027,17 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 // job.
                 self.canvas_size = frame_event.size;
                 try self.rebuild(runtime, frame_event.window_id);
+            } else if (runtime.registeredCanvasFontCount() != self.fonts_built_count) {
+                // A face joined the registry after install (late
+                // registration through the runtime seam). The runtime
+                // already invalidated measurement caches and requested
+                // frames for every open surface (noteCanvasFontsChanged),
+                // but repainting retained geometry only re-inks text
+                // measured with the OLD seam answers: honoring the fonts
+                // doc's promise — every open surface re-measures — means
+                // rebuilding so layout and the re-emitted display lists
+                // charge the registered face's advances.
+                try self.rebuildForRegisteredFonts(runtime);
             } else if (self.options.web_panes != null) {
                 // Re-snap the webview panes each presented frame: a shell
                 // relayout that stomped a pane frame also invalidated the
@@ -2995,8 +3092,37 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 // stale bounds.
                 slot.canvas_size = frame_event.size;
                 try self.rebuildWindowSlot(runtime, slot);
+            } else if (runtime.registeredCanvasFontCount() != self.fonts_built_count) {
+                // Late registration, first observed on a secondary
+                // window's frame (registration requests frames for every
+                // open surface, and arrival order is the platform's):
+                // the same all-surfaces rebuild as the main canvas —
+                // the count is app-level, so whichever surface's frame
+                // lands first re-measures all of them.
+                try self.rebuildForRegisteredFonts(runtime);
             }
             try self.presentFrame(runtime, frame_event, slot.canvasLabel(), installing);
+        }
+
+        /// A face joined the runtime's font registry after this app's
+        /// trees were built: rebuild EVERY installed surface — main
+        /// canvas and declared secondary windows — so widget frames and
+        /// baked text runs re-measure against the registered face, then
+        /// adopt the count. Rebuild re-emits each surface's display list
+        /// (`rebuildEmitsTokens` treats a text-measure provider change
+        /// as an emit reason), so the repaint the runtime already
+        /// requested draws re-measured geometry, not re-inked stale
+        /// frames.
+        fn rebuildForRegisteredFonts(self: *Self, runtime: *Runtime) anyerror!void {
+            try self.rebuildAllViews(runtime);
+            // Adopt the count only AFTER the rebuild succeeded:
+            // production dispatch degrades errors, so a failed rebuild
+            // (widget budget, allocator pressure, a secondary window's
+            // emit) that had already adopted the count would mark stale
+            // layouts as font-current and never retry. Left unadopted,
+            // the error leaves the count mismatched and the next
+            // presented frame retries the rebuild.
+            self.fonts_built_count = runtime.registeredCanvasFontCount();
         }
 
         /// Present the planned canvas frame: GPU packet when the platform
@@ -3338,6 +3464,33 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             }
         }
 
+        /// Trackpad pinch reaches the app as the view-global gesture
+        /// channel (`Options.on_pinch`): only the pinch kinds of the raw
+        /// gpu-surface input surface here — every other raw input kind
+        /// stays runtime-internal (widgets and the semantic Msg surface
+        /// already carry it). The Msg dispatch rides the same journaled
+        /// input event, so a recorded pinch replays to the identical
+        /// model.
+        fn handlePinch(self: *Self, runtime: *Runtime, input_event: platform.GpuSurfaceInputEvent) anyerror!void {
+            const map = self.options.on_pinch orelse return;
+            const phase: platform.PinchPhase = switch (input_event.kind) {
+                .pinch_begin => .begin,
+                .pinch_change => .change,
+                .pinch_end => .end,
+                else => return,
+            };
+            if (map(.{
+                .window_id = input_event.window_id,
+                .label = input_event.label,
+                .phase = phase,
+                .scale = input_event.scale,
+                .x = input_event.x,
+                .y = input_event.y,
+            })) |msg| {
+                try self.dispatch(runtime, input_event.window_id, msg);
+            }
+        }
+
         /// Split-fraction changes route through the split's `on_resize`
         /// constructor. The payload is the fraction the runtime already
         /// applied, so a model that stores it and echoes it back into
@@ -3505,5 +3658,20 @@ fn effectsMinimizeWindowByLabel(context: *anyopaque, window_label: []const u8) b
     const runtime: *Runtime = @ptrCast(@alignCast(context));
     const window_id = effectsWindowIdByLabel(runtime, window_label) orelse return false;
     runtime.minimizeWindow(window_id) catch return false;
+    return true;
+}
+
+fn effectsShowWindowByLabel(context: *anyopaque, window_label: []const u8) bool {
+    const runtime: *Runtime = @ptrCast(@alignCast(context));
+    // A policy-hidden window keeps `open` true, so the same live-window
+    // resolution close/minimize use finds it.
+    const window_id = effectsWindowIdByLabel(runtime, window_label) orelse return false;
+    runtime.showWindow(window_id) catch return false;
+    return true;
+}
+
+fn effectsQuitApp(context: *anyopaque) bool {
+    const runtime: *Runtime = @ptrCast(@alignCast(context));
+    runtime.quitApp() catch return false;
     return true;
 }

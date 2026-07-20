@@ -1,5 +1,6 @@
 const std = @import("std");
 const geometry = @import("geometry");
+const canvas = @import("canvas");
 const security = @import("../security/root.zig");
 
 pub const default_gpu_frame_interval_ns: u64 = 16_666_667;
@@ -152,6 +153,15 @@ pub const PlatformFeature = enum {
     /// keeps emitting; the null platform models the rule through its
     /// windows' modeled occlusion so the suites can pin it.
     audio_spectrum,
+    /// The `close_policy = .hide` window shape: the host can intercept
+    /// the user's close affordance, keep the window alive off the
+    /// glass, and re-show it later (`show_window_fn`, tray actions, the
+    /// macOS Dock reopen). macOS and Windows implement it; GTK reports
+    /// false — Linux has no status-item affordance in this toolkit, so
+    /// a hidden window would be unreachable, and window create refuses
+    /// the policy with a teaching error instead. The null platform
+    /// models full support.
+    window_hide_on_close,
 };
 
 pub const WebViewSourceKind = enum {
@@ -256,12 +266,27 @@ pub const max_gpu_surface_packet_binary_bytes: usize = 512 * 1024;
 pub const max_gpu_present_fallback_detail_bytes: usize = 32;
 /// Per-image bound for the binary gpu-surface image upload side-channel;
 /// matches the runtime registry's per-slot bound
-/// (`canvas_limits.max_registered_canvas_image_pixel_bytes`).
+/// (`canvas_limits.max_registered_canvas_image_pixel_bytes`). Applies to
+/// ORDINARY registered-image ids only: the registry refuses anything
+/// larger at registration, so an over-bound upload of a registered image
+/// can only be an engine bug and is refused loudly here rather than
+/// copied into host allocations.
 pub const max_gpu_surface_image_pixel_bytes: usize = 1024 * 1024;
+/// Per-image bound for uploads in the media-surface texture namespace
+/// (ids with `canvas.media_surface_image_id_bit` set — producer-pushed
+/// dynamic textures, structurally disjoint from registered-image ids):
+/// video scale, not avatar scale. Matches the producer channel's
+/// per-frame budget (`canvas_limits.max_media_surface_pixel_bytes`; a
+/// lockstep test in media_surface_tests.zig pins the pair), so a frame
+/// the producer accepted — a full 1920x1080 RGBA8 frame included — can
+/// never be refused between adoption and host presentation.
+pub const max_gpu_surface_media_image_pixel_bytes: usize = 8 * 1024 * 1024;
 /// Per-font bound for the gpu-surface font registration side-channel;
 /// matches the runtime registry's per-slot bound
-/// (`canvas_limits.max_registered_canvas_font_bytes`).
-pub const max_gpu_surface_font_bytes: usize = 2 * 1024 * 1024;
+/// (`canvas_limits.max_registered_canvas_font_bytes`), sized so full
+/// CJK faces register (Noto Sans SC's TrueType build, the largest
+/// measured, is 17.8 MB).
+pub const max_gpu_surface_font_bytes: usize = 24 * 1024 * 1024;
 
 pub const ShortcutModifiers = struct {
     primary: bool = false,
@@ -506,6 +531,24 @@ pub const WindowShowMode = enum {
     on_first_present,
 };
 
+/// What the user's close affordance (the red traffic light, cmd+W, the
+/// caption X) does to this window.
+/// `.quit` is the default and today's behavior unchanged: the window
+/// really closes, and the last close follows the host's exit semantics.
+/// `.hide` is the menu-bar/tray-app shape: the close affordance hides
+/// the window instead — it stays alive in the host's records (no
+/// shutdown), `WindowState.hidden` flips true on the frame channel,
+/// and `Effects.showWindow` / the macOS Dock reopen bring it back.
+/// Hosts that cannot re-show a hidden window (GTK has no status item
+/// to click) refuse `.hide` at create time with a teaching error —
+/// never a silent no-op that strands the window.
+/// Deliberate enum room for a future `.event` tier (model-decides
+/// close, for unsaved-changes flows) — not implemented yet.
+pub const WindowClosePolicy = enum {
+    quit,
+    hide,
+};
+
 pub const WindowOptions = struct {
     id: WindowId = 1,
     label: []const u8 = "main",
@@ -523,6 +566,9 @@ pub const WindowOptions = struct {
     /// does not grow an already-smaller restored frame.
     min_width: f32 = 0,
     min_height: f32 = 0,
+    /// What the user's close affordance does — see `WindowClosePolicy`.
+    /// Fixed at create like the titlebar: it is host window state.
+    close_policy: WindowClosePolicy = .quit,
 
     pub fn resolvedTitle(self: WindowOptions, app_name: []const u8) []const u8 {
         return if (self.title.len > 0) self.title else app_name;
@@ -539,6 +585,16 @@ pub const WindowState = struct {
     focused: bool = true,
     maximized: bool = false,
     fullscreen: bool = false,
+    /// True while the window is alive but off the glass because its
+    /// `close_policy = .hide` intercepted a user close (the menu-bar-app
+    /// shape): the window keeps its views and native identity, `open`
+    /// stays true, and a show — `Effects.showWindow`, a tray action's
+    /// consequence, the macOS Dock reopen — flips it back. Distinct from
+    /// minimized (which keeps a Dock/taskbar affordance) and from
+    /// closed (`open = false`, the window is gone). Session-transient:
+    /// never persisted to the window-state store, so every launch
+    /// starts shown.
+    hidden: bool = false,
 };
 
 pub const WindowInfo = struct {
@@ -549,6 +605,8 @@ pub const WindowInfo = struct {
     scale_factor: f32 = 1,
     open: bool = true,
     focused: bool = false,
+    /// Alive but policy-hidden — see `WindowState.hidden`.
+    hidden: bool = false,
 
     pub fn state(self: WindowInfo) WindowState {
         return .{
@@ -559,6 +617,7 @@ pub const WindowInfo = struct {
             .scale_factor = self.scale_factor,
             .open = self.open,
             .focused = self.focused,
+            .hidden = self.hidden,
         };
     }
 };
@@ -577,6 +636,8 @@ pub const WindowCreateOptions = struct {
     /// `WindowOptions.min_width`/`min_height`); 0 = no floor.
     min_width: f32 = 0,
     min_height: f32 = 0,
+    /// See `WindowOptions.close_policy`.
+    close_policy: WindowClosePolicy = .quit,
     source: ?WebViewSource = null,
 
     pub fn windowOptions(self: WindowCreateOptions, id: WindowId, label: []const u8) WindowOptions {
@@ -592,6 +653,7 @@ pub const WindowCreateOptions = struct {
             .show = self.show,
             .min_width = self.min_width,
             .min_height = self.min_height,
+            .close_policy = self.close_policy,
         };
     }
 };
@@ -1078,6 +1140,14 @@ pub const AppInfo = struct {
     /// default menus: web items like Reload only exist when a webview
     /// can answer them.
     has_web_content: bool = false,
+    /// Whether the manifest declares the "tray" capability (a status
+    /// item). Close policy `.hide` leans on it where the OS has no
+    /// built-in re-show affordance: hiding a window on windows removes
+    /// its taskbar entry and windows has no dock-reopen path, so only a
+    /// tray icon can bring the hidden window back. The Windows host
+    /// folds this into its `window_hide_on_close` answer; macOS ignores
+    /// it (the Dock reopen path always exists).
+    declares_tray: bool = false,
     window_title: []const u8 = "",
     bundle_id: []const u8 = "dev.native_sdk.app",
     icon_path: []const u8 = "",
@@ -1550,6 +1620,16 @@ pub const GpuSurfaceInputKind = enum {
     ime_set_composition,
     ime_commit_composition,
     ime_cancel_composition,
+    // Trackpad gestures are phase-explicit (every source models phases:
+    // NSEvent.phase on macOS, GTK GestureZoom begin/scale-changed/end,
+    // Windows precision-touchpad gesture messages), and the family stays
+    // open for rotate/smart-zoom later. Only the macOS host emits these
+    // today; Windows (precision touchpad) and Linux (GTK GestureZoom)
+    // are staged follow-ups — on those platforms the kinds simply never
+    // arrive.
+    pinch_begin,
+    pinch_change,
+    pinch_end,
 };
 
 pub const GpuSurfaceInputEvent = struct {
@@ -1568,6 +1648,73 @@ pub const GpuSurfaceInputEvent = struct {
     text: []const u8 = "",
     composition_cursor: ?usize = null,
     modifiers: ShortcutModifiers = .{},
+    /// Pinch magnification DELTA for this event: nonzero only on
+    /// `pinch_change`, 0 on begin/end. The delta is MULTIPLICATIVE: the
+    /// cumulative gesture scale is the running product of `(1 + scale)`
+    /// across the gesture's change events. On macOS this is AppKit's
+    /// raw per-event `NSEvent.magnification`, forwarded untransformed —
+    /// raw magnification IS the multiplicative per-event delta, the
+    /// convention every browser engine ships (see the doctrine note at
+    /// `magnifyWithEvent:` in appkit_host.m), so the product matches
+    /// the zoom the same gesture performs in Safari and Chrome. The
+    /// host guarantees `1 + scale > 0` on every event (a per-event
+    /// floor clamps the physically impossible). The pointer anchor rides
+    /// `x`/`y` (view-local, same space as pointer events) — the pointer
+    /// location during the gesture, NOT a midpoint between the fingers:
+    /// hosts report gesture events at the pointer (AppKit's
+    /// `locationInWindow`), and zoom-at-cursor is the anchoring apps
+    /// want.
+    scale: f32 = 0,
+};
+
+/// Pinch gesture phase for the app-level pinch channel (`Options.on_pinch`
+/// / the TS core's `pinchMsg` export). Every source is phase-explicit
+/// (NSEvent phases, GTK GestureZoom, Windows precision-touchpad gestures);
+/// a host-cancelled gesture folds into `.end` — pinch delivers incremental
+/// deltas the app applies as they arrive, so there is no transient state
+/// to roll back the way `pointer_cancel` rolls back an in-flight press.
+/// A terminal host event (Ended or Cancelled) that still measured a
+/// nonzero magnification delivers that delta as a final `.change` before
+/// the `.end`, so the cumulative product always matches what the OS
+/// reported.
+pub const PinchPhase = enum {
+    begin,
+    change,
+    end,
+};
+
+/// The pinch channel's app-facing record, derived from the raw
+/// `gpu_surface_input` pinch events. Pinch bypasses the widget pipeline
+/// deliberately: it is a view-global gesture (timeline/canvas zoom), the
+/// `on_key`-fallback shape rather than a widget-targeted event.
+pub const PinchEvent = struct {
+    /// Source identity: which window and gpu-surface view the gesture
+    /// happened on (the `GpuFrame` identity shape, because `x`/`y` are
+    /// view-local — a coordinate without its view is not a position).
+    /// Multi-window and multi-view apps tell pinches apart by these.
+    /// `label` is borrowed for the callback, like every event slice:
+    /// a model that keeps it must copy.
+    window_id: WindowId = 1,
+    label: []const u8 = "",
+    phase: PinchPhase,
+    /// Magnification DELTA for this event: nonzero only on `.change`,
+    /// 0 on begin/end. The delta is MULTIPLICATIVE — the cumulative
+    /// gesture scale is the running product of `(1 + scale)` across the
+    /// gesture's change events; apply it memorylessly
+    /// (`zoom *= 1 + scale`), no gesture-start bookkeeping. On macOS
+    /// this is AppKit's raw per-event `NSEvent.magnification`, which IS
+    /// that multiplicative delta per the browser-engine convention, so
+    /// the product matches the zoom the same gesture performs in Safari
+    /// and Chrome. Every event keeps `1 + scale > 0`.
+    scale: f32 = 0,
+    /// The pointer anchor, view-local canvas points (the pointer-event
+    /// space): where the zoom should anchor. This is the POINTER
+    /// location during the gesture (AppKit reports gesture events at
+    /// `locationInWindow`), not a midpoint between the fingers — raw
+    /// touch positions are trackpad-normalized and never reach view
+    /// space, and zoom-at-cursor is what apps want anyway.
+    x: f32 = 0,
+    y: f32 = 0,
 };
 
 /// Upper bound on native scroll drivers per gpu-surface view (one per
@@ -1690,8 +1837,11 @@ pub const GpuSurfaceImagePixels = struct {
 /// keyed by the canvas font id host-wide. The engine validates the bytes
 /// (a parseable TrueType face under the registry bounds) before this
 /// call, so hosts may treat a decode failure as a hard error rather than
-/// a fallback. Ids are permanent for the process — the engine never
-/// re-registers an id with different bytes.
+/// a fallback. Ids are permanent per RUNTIME (one runtime never
+/// re-registers an id with different bytes), but host font state is
+/// per-process and runtimes are not: a later runtime may re-register an
+/// id a still-live earlier runtime also holds, and the host resolves the
+/// most recent registration (last wins).
 pub const GpuSurfaceFontData = struct {
     id: u64,
     ttf: []const u8,
@@ -1817,6 +1967,15 @@ pub const WidgetAccessibilityActionKind = enum(c_int) {
     drag = 8,
     drop_files = 9,
     dismiss = 10,
+    // The composition verbs never arrive from desktop assistive-tech
+    // bridges (AppKit has no AX composition action); they exist so the
+    // DIRECT verb surfaces (embed hosts, automation commands) and the
+    // session journal can carry every accessibility verb as one
+    // `widget_accessibility_action` — replay re-runs the verb, focus
+    // included, instead of replaying its untargeted ime children.
+    set_composition = 11,
+    commit_composition = 12,
+    cancel_composition = 13,
 };
 
 pub const WidgetAccessibilityActionEvent = struct {
@@ -1945,6 +2104,30 @@ pub const PlatformServices = struct {
     /// controls — chromeless windows have no system button to click.
     /// Platforms without the concept leave this null.
     minimize_window_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId) anyerror!void = null,
+    /// The real OS show verb: unhide + activate (macOS deminiaturize +
+    /// makeKeyAndOrderFront + activate, Windows SW_RESTORE/SW_SHOW +
+    /// foreground, GTK `gtk_window_present`) — the counterpart to a
+    /// `close_policy = .hide` hide, and the tray "Open" consequence.
+    /// Platforms without the concept leave this null.
+    show_window_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId) anyerror!void = null,
+    /// The graceful app quit: terminate through the SAME shutdown path
+    /// a last-window close takes — but the host QUEUES the emit, so
+    /// `app_shutdown` dispatches on its NEXT loop turn, only after the
+    /// dispatch that requested the quit has returned. Never emit
+    /// synchronously from inside this call: the request arrives mid
+    /// dispatch (the command whose update returned it is still on the
+    /// recorder's staged-event stack), and a nested emit seals the
+    /// session journal before the requesting command commits — the
+    /// record is lost and replay diverges. Before the run loop starts
+    /// (a quit from App.start's update, or from a boot command in the
+    /// synchronous first canvas frame) the host parks the request and
+    /// drains it at top level after the current callback returns.
+    /// Either way `app.stop` runs exactly once, and the shutdown is
+    /// journaled like any platform event. The null platform's
+    /// `quit_pending`/`takeQueuedQuit` seam is the reference model of
+    /// the queued shape. Platforms without the concept leave this
+    /// null.
+    quit_app_fn: ?*const fn (context: ?*anyopaque) anyerror!void = null,
     /// Hand the ACTIVE pointer-down to the platform as a window-drag
     /// gesture (the hidden-titlebar drag-region channel): the window
     /// moves once the pointer actually moves — a plain click moves
@@ -2102,7 +2285,34 @@ pub const PlatformServices = struct {
     /// without host-side text (GTK/Win32/null default), where the engine
     /// measures with the parsed face and inks it through the reference
     /// renderer.
-    register_gpu_surface_font_fn: ?*const fn (context: ?*anyopaque, font: GpuSurfaceFontData) anyerror!void = null,
+    ///
+    /// Returns the host's ownership token for THIS registration of the
+    /// id. Host font state is per-process while ids are only permanent
+    /// per-runtime, so two live runtimes can register the same id (last
+    /// wins); the token names which registration a later unregister may
+    /// remove — the runtime stores it beside the captured unregister
+    /// owner and passes it back at teardown. Platforms that retain no
+    /// per-id host state (a stateless accept) return 0: there was
+    /// nothing installed, so there is nothing a token could own, and an
+    /// unregister carrying 0 removes nothing.
+    register_gpu_surface_font_fn: ?*const fn (context: ?*anyopaque, font: GpuSurfaceFontData) anyerror!u64 = null,
+    /// Teardown twin of the registration seam above: return whatever
+    /// per-id state the host retained for a registered face (descriptor
+    /// tables, size/measurement caches) when the runtime that registered
+    /// the id deinits. Fonts are per-runtime but host font state is
+    /// per-process, so without this seam an embedder cycling runtimes
+    /// with fresh ids grows host state for the process lifetime.
+    /// `token` is the ownership token the matching register call
+    /// returned: the host removes the id's state ONLY while the id's
+    /// current registration still carries that token, so an older
+    /// runtime's deinit can never tear down a newer runtime's live face
+    /// under a shared id. A stale token (the id was re-registered since)
+    /// is a no-op accept — the registration it owned is already gone,
+    /// which is exactly the state its owner asked for. Unregistering an
+    /// id the host never saw is likewise a no-op, not an error. Null on
+    /// platforms whose register seam is itself null (GTK/Win32 default)
+    /// — with no host font state there is nothing to return.
+    unregister_gpu_surface_font_fn: ?*const fn (context: ?*anyopaque, id: u64, token: u64) anyerror!void = null,
     update_widget_accessibility_fn: ?*const fn (context: ?*anyopaque, snapshot: WidgetAccessibilitySnapshot) anyerror!void = null,
     /// Reconcile the native scroll drivers for a gpu-surface view against
     /// the full desired set: create missing drivers, update frames /
@@ -2222,6 +2432,16 @@ pub const PlatformServices = struct {
     pub fn minimizeWindow(self: PlatformServices, window_id: WindowId) anyerror!void {
         const minimize_fn = self.minimize_window_fn orelse return error.UnsupportedService;
         return minimize_fn(self.context, window_id);
+    }
+
+    pub fn showWindow(self: PlatformServices, window_id: WindowId) anyerror!void {
+        const show_fn = self.show_window_fn orelse return error.UnsupportedService;
+        return show_fn(self.context, window_id);
+    }
+
+    pub fn quitApp(self: PlatformServices) anyerror!void {
+        const quit_fn = self.quit_app_fn orelse return error.UnsupportedService;
+        return quit_fn(self.context);
     }
 
     pub fn startWindowDrag(self: PlatformServices, window_id: WindowId) anyerror!void {
@@ -2570,7 +2790,19 @@ pub const PlatformServices = struct {
     pub fn uploadGpuSurfaceImage(self: PlatformServices, image: GpuSurfaceImagePixels) anyerror!void {
         const expected = image.expectedByteLen() orelse return error.InvalidGpuSurfaceImage;
         if (image.rgba8.len != expected) return error.InvalidGpuSurfaceImage;
-        if (image.rgba8.len > max_gpu_surface_image_pixel_bytes) return error.InvalidGpuSurfaceImage;
+        // Two honest bounds, keyed by the id namespace: hosts copy every
+        // upload into host-owned allocations (AppKit's NSData + NSImage
+        // store), so each bound teaches the real cost of its id space.
+        // Ordinary registered images are avatar-scale by the registry's
+        // own slot bound; media-surface textures (the reserved high-bit
+        // namespace) are video-scale by the producer channel's frame
+        // budget — the bound the producer already enforced, so nothing a
+        // producer staged can fail here.
+        const bound = if ((image.id & canvas.media_surface_image_id_bit) != 0)
+            max_gpu_surface_media_image_pixel_bytes
+        else
+            max_gpu_surface_image_pixel_bytes;
+        if (image.rgba8.len > bound) return error.InvalidGpuSurfaceImage;
         const upload_fn = self.upload_gpu_surface_image_fn orelse return error.UnsupportedService;
         return upload_fn(self.context, image);
     }
@@ -2581,11 +2813,23 @@ pub const PlatformServices = struct {
         return remove_fn(self.context, id);
     }
 
-    pub fn registerGpuSurfaceFont(self: PlatformServices, font: GpuSurfaceFontData) anyerror!void {
+    /// Returns the host's ownership token for this registration (0 from
+    /// hosts that retain no per-id state) — see
+    /// `register_gpu_surface_font_fn`.
+    pub fn registerGpuSurfaceFont(self: PlatformServices, font: GpuSurfaceFontData) anyerror!u64 {
         if (font.id == 0) return error.InvalidGpuSurfaceFont;
         if (font.ttf.len == 0 or font.ttf.len > max_gpu_surface_font_bytes) return error.InvalidGpuSurfaceFont;
         const register_fn = self.register_gpu_surface_font_fn orelse return error.UnsupportedService;
         return register_fn(self.context, font);
+    }
+
+    /// `token` must be the value the matching `registerGpuSurfaceFont`
+    /// returned; a stale token is a no-op accept — see
+    /// `unregister_gpu_surface_font_fn`.
+    pub fn unregisterGpuSurfaceFont(self: PlatformServices, id: u64, token: u64) anyerror!void {
+        if (id == 0) return error.InvalidGpuSurfaceFont;
+        const unregister_fn = self.unregister_gpu_surface_font_fn orelse return error.UnsupportedService;
+        return unregister_fn(self.context, id, token);
     }
 
     pub fn updateWidgetAccessibility(self: PlatformServices, snapshot: WidgetAccessibilitySnapshot) anyerror!void {
@@ -2666,6 +2910,10 @@ fn defaultSupportsFeature(services: PlatformServices, feature: PlatformFeature) 
         // cannot see it; platforms that analyze answer through their own
         // `supports_fn` (like file_drops and gpu_surfaces above).
         .audio_spectrum => false,
+        // Hide-on-close is host close-delegate behavior, not a service
+        // verb: hosts that implement it answer through their own
+        // `supports_fn`. The generic floor is honest refusal.
+        .window_hide_on_close => false,
     };
 }
 

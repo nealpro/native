@@ -76,6 +76,17 @@ typedef enum {
     NATIVE_SDK_APPKIT_GPU_INPUT_IME_COMMIT_COMPOSITION = 9,
     NATIVE_SDK_APPKIT_GPU_INPUT_IME_CANCEL_COMPOSITION = 10,
     NATIVE_SDK_APPKIT_GPU_INPUT_POINTER_CANCEL = 11,
+    /* Trackpad pinch phases (magnifyWithEvent:). The event's `scale`
+     * field carries the per-event magnification DELTA on PINCH_CHANGE —
+     * raw NSEvent.magnification, which IS the multiplicative per-event
+     * delta per the browser-engine convention (see the doctrine note at
+     * magnifyWithEvent: in appkit_host.m); cumulative gesture scale is
+     * the product of (1 + delta); 0 on begin/end. The pointer anchor rides
+     * x/y (the event's locationInWindow — gesture events report the
+     * pointer location, not a midpoint between the fingers). */
+    NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_BEGIN = 12,
+    NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_CHANGE = 13,
+    NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_END = 14,
 } native_sdk_appkit_gpu_input_kind_t;
 
 typedef enum {
@@ -224,6 +235,10 @@ typedef struct {
     double y;
     int open;
     int focused;
+    /* WINDOW_FRAME: nonzero while the window is alive but hidden by
+     * its close_policy (.hide intercepted a user close). open stays 1
+     * for the window's whole hidden stretch. */
+    int hidden;
     const char *label;
     size_t label_len;
     const char *shortcut_id;
@@ -331,7 +346,20 @@ void native_sdk_appkit_set_dock_icon_rgba(native_sdk_appkit_host_t *host, const 
 // keeping the pre-masking behavior (icon shown unshaped) as the floor.
 void native_sdk_appkit_set_dock_icon_file(native_sdk_appkit_host_t *host, const char *path, size_t path_len);
 void native_sdk_appkit_run(native_sdk_appkit_host_t *host, native_sdk_appkit_event_callback_t callback, void *context);
+// The host-side shutdown request: a failed event emit asks the host to
+// deliver SHUTDOWN and stop. While the run loop is live the delivery is
+// queued to the next turn; before [NSApp run] it happens inline (the
+// failed-START precedent — runWithCallback's didShutdown check honors
+// it before the loop would start).
 void native_sdk_appkit_stop(native_sdk_appkit_host_t *host);
+// The quit VERB's landing point (fx.quitApp): always deferred, never
+// inline — the verb arrives mid dispatch, and the shutdown must emit
+// only after the requesting dispatch has committed to the session
+// recorder. While the run loop is live the deferral is a main-queue
+// hop; before [NSApp run] the request parks as a pending flag that
+// runWithCallback drains at top level after the pre-run dispatch that
+// carried it returns.
+void native_sdk_appkit_request_stop(native_sdk_appkit_host_t *host);
 void native_sdk_appkit_load_webview(native_sdk_appkit_host_t *host, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback);
 void native_sdk_appkit_load_window_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback);
 void native_sdk_appkit_set_bridge_callback(native_sdk_appkit_host_t *host, native_sdk_appkit_bridge_callback_t callback, void *context);
@@ -353,6 +381,17 @@ int native_sdk_appkit_close_window(native_sdk_appkit_host_t *host, uint64_t wind
 // window controls on chromeless windows. Returns 0 when the window id
 // is unknown.
 int native_sdk_appkit_minimize_window(native_sdk_appkit_host_t *host, uint64_t window_id);
+// The show verb: bring the window back to the glass and activate the
+// app (deminiaturize + makeKeyAndOrderFront) — the counterpart to a
+// close_policy .hide hide, and the tray-menu "Open" consequence.
+// Returns 0 when the window id is unknown.
+int native_sdk_appkit_show_window(native_sdk_appkit_host_t *host, uint64_t window_id);
+// What the user's close affordance does to this window: 0 = quit (the
+// default: really close; last close follows app exit semantics),
+// 1 = hide (order out and keep running — the menu-bar-app shape).
+// Applied right after create, like the content min-size floor.
+// Returns 0 when the window id is unknown.
+int native_sdk_appkit_set_window_close_policy(native_sdk_appkit_host_t *host, uint64_t window_id, int close_policy);
 // Window-drag region channel: called during dispatch of the pointer-down
 // that starts the gesture. Single click hands the event to
 // -[NSWindow performWindowDragWithEvent:] (moves only on actual
@@ -475,8 +514,26 @@ int native_sdk_appkit_measure_text_advances(uint64_t font_id, double size, const
 
 // Register engine-validated TrueType bytes under a canvas font id so
 // measurement and packet text drawing resolve the id to this exact face.
-// Returns 1 on success, 0 when CoreText rejects the data.
-int native_sdk_appkit_register_font(uint64_t font_id, const uint8_t *bytes, size_t bytes_len);
+// Returns 1 on success, 0 when CoreText rejects the data. On success
+// `*out_token` is the registration's ownership token — the handle the
+// caller must present to native_sdk_appkit_unregister_font, so teardown
+// removes exactly this registration (font ids are per-runtime while
+// host font state is per-process: a later runtime may re-register the
+// id, and its live face must survive the older owner's teardown). Hosts
+// that retain no font state (the Chromium engine's stateless accept)
+// write 0: nothing installed, nothing a token could own.
+int native_sdk_appkit_register_font(uint64_t font_id, const uint8_t *bytes, size_t bytes_len, uint64_t *out_token);
+// Drop the per-id state a registration installed (the descriptor and its
+// caches) — the teardown twin Runtime.deinit calls, because font ids are
+// per-runtime while this host's font state is per-process. `token` must
+// be the value the matching register call reported: state is removed
+// only while the id's current registration still carries it, so an
+// older runtime's deinit never tears down a newer runtime's live face
+// under a shared id. A stale token — like an id with no installed
+// descriptor — is a no-op accept: the registration the token owned is
+// already gone, which is the state the caller asked for. Returns 1 on
+// accept, 0 only for the invalid id 0.
+int native_sdk_appkit_unregister_font(uint64_t font_id, uint64_t token);
 /* Decode encoded image bytes (PNG, JPEG, ... — whatever ImageIO supports)
  * through CGImageSource into tightly packed, row-major, straight-alpha
  * (non-premultiplied) RGBA8 written into `pixels`. Returns 1 on success

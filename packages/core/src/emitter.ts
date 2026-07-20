@@ -140,6 +140,7 @@ const MAX_SPAWN_ARGV = 16;
 const MAX_SPAWN_ARGV_BYTES = 2048;
 const MAX_SPAWN_STDIN_BYTES = 4096;
 const MAX_AUDIO_PATH_BYTES = 1024;
+const MAX_IMAGE_PATH_BYTES = 1024;
 
 /// The closed `Cmd.fetch` verb set, wire value = position.
 const FETCH_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"];
@@ -148,6 +149,15 @@ const FETCH_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"];
 /// engine's event vocabulary, matched by member NAME (declaration order is
 /// the app's own).
 const AUDIO_STATES = ["loaded", "position", "completed", "failed", "rejected", "spectrum"];
+
+/// The image load result states an event arm's `state` union must carry —
+/// the engine's outcome vocabulary, matched by member NAME (declaration
+/// order is the app's own).
+const IMAGE_STATES = [
+  "loaded", "rejected", "not_found", "io_failed", "connect_failed", "tls_failed",
+  "protocol_failed", "timed_out", "http_status", "cancelled", "too_large",
+  "unsupported", "decode_failed", "registry_full", "alloc_failed",
+];
 
 /// Names the emitted module's own fixtures occupy (header helpers + commit
 /// machinery): module-level claims and function locals unique around them.
@@ -1171,7 +1181,7 @@ export class Emitter {
   }
 
   /// Validate the generated-wiring channel exports (`appearanceMsg`,
-  /// `chromeMsg`, `frameMsg`, `keyMsg`; `envMsgs` validates during its own
+  /// `chromeMsg`, `frameMsg`, `keyMsg`, `pinchMsg`; `envMsgs` validates during its own
   /// emission and `commandMsg` needs only its fn form): the wiring builds
   /// these host events structurally from the declarations, so a wrong
   /// shape must be a teaching NS1033 at check time — transpile-clean
@@ -1252,7 +1262,7 @@ export class Emitter {
       }
       if (ts.isFunctionDeclaration(stmt) && stmt.name && this.isExportedDecl(stmt)) {
         const name = stmt.name.text;
-        if (name !== "frameMsg" && name !== "keyMsg") continue;
+        if (name !== "frameMsg" && name !== "keyMsg" && name !== "pinchMsg") continue;
         const returnsMsgOrNull = ((): boolean => {
           if (!stmt.type) return false;
           const t = this.table.resolveTypeNode(stmt.type);
@@ -1281,7 +1291,7 @@ export class Emitter {
               "NS1033",
             );
           }
-        } else {
+        } else if (name === "keyMsg") {
           const paramT = stmt.parameters.length === 1 && stmt.parameters[0].type
             ? this.table.resolveTypeNode(stmt.parameters[0].type!)
             : null;
@@ -1297,6 +1307,42 @@ export class Emitter {
             this.fail(
               stmt,
               "`keyMsg` takes one `KeyEvent` parameter, exactly `{ key: string; shift: boolean; control: boolean; alt: boolean; super: boolean }`",
+              "NS1033",
+            );
+          }
+        } else {
+          // pinchMsg: { windowId, label: string,
+          //   phase: <named "begin"|"change"|"end" alias>, scale, x, y }
+          //   — matched by NAME (the wiring maps the phase enum by
+          //   member name and widens the numbers; windowId/label are the
+          //   source identity — x/y are view-local, so a coordinate
+          //   without its view is not a position).
+          const paramT = stmt.parameters.length === 1 && stmt.parameters[0].type
+            ? this.table.resolveTypeNode(stmt.parameters[0].type!)
+            : null;
+          const fields = paramT ? recordFields(paramT) : null;
+          const phase = fields ? fieldNamed(fields, "phase") : undefined;
+          const phaseEnum = phase && phase.type.k === "enum" ? this.table.enums.get(phase.type.name) : null;
+          const phaseOk =
+            phaseEnum !== null &&
+            phaseEnum !== undefined &&
+            phaseEnum.members.length === 3 &&
+            phaseEnum.members.includes("begin") &&
+            phaseEnum.members.includes("change") &&
+            phaseEnum.members.includes("end");
+          const ok =
+            fields !== null &&
+            fields.length === 6 &&
+            phaseOk &&
+            fieldNamed(fields, "label")?.type.k === "string" &&
+            (["windowId", "scale", "x", "y"] as const).every((n) => {
+              const f = fieldNamed(fields, n);
+              return f !== undefined && isNum(f.type.k);
+            });
+          if (!ok) {
+            this.fail(
+              stmt,
+              '`pinchMsg` takes one `PinchEvent` parameter, exactly `{ windowId: number; label: string; phase: PinchPhase; scale: number; x: number; y: number }` where PinchPhase is a named "begin" | "change" | "end" alias',
               "NS1033",
             );
           }
@@ -2018,7 +2064,7 @@ export class Emitter {
       if (method === "host") {
         const nameArg = e.arguments[0];
         if (!nameArg || !ts.isStringLiteral(nameArg)) this.fail(e, "Cmd.host name (a string literal)");
-        if (nameArg.text.length > 255) this.fail(nameArg, "Cmd.host name over 255 bytes");
+        if (utf8ByteLength(nameArg.text) > 255) this.fail(nameArg, "Cmd.host name over 255 bytes");
         const rest = e.arguments.slice(1);
         // One bytes/record argument is the v2 payload form (host_bytes on
         // the wire); a payload with anything alongside it has no encoding.
@@ -2047,7 +2093,7 @@ export class Emitter {
       if (method === "request") {
         const nameArg = e.arguments[0];
         if (!nameArg || !ts.isStringLiteral(nameArg)) this.fail(e, "Cmd.request name (a string literal)");
-        if (nameArg.text.length > 255) this.fail(nameArg, "Cmd.request name over 255 bytes");
+        if (utf8ByteLength(nameArg.text) > 255) this.fail(nameArg, "Cmd.request name over 255 bytes");
         const payloadArg = e.arguments[1];
         if (!payloadArg) this.fail(e, "Cmd.request payload (bytes or a flat record)");
         if (!this.isHostPayloadArg(payloadArg, ctx)) {
@@ -2066,7 +2112,7 @@ export class Emitter {
         if (!keyArg || !ts.isStringLiteral(keyArg)) {
           this.fail(e, `\`Cmd.cancel\` takes the effect key as a string literal`, "NS1027");
         }
-        if (keyArg.text.length > 255) this.fail(keyArg, "Cmd.cancel key over 255 bytes");
+        if (utf8ByteLength(keyArg.text) > 255) this.fail(keyArg, "Cmd.cancel key over 255 bytes");
         return `rt.cmdCancel("${escapeZigString(keyArg.text)}")`;
       }
       if (method === "readFile") {
@@ -2101,7 +2147,7 @@ export class Emitter {
         if (!keyArg || !ts.isStringLiteral(keyArg)) {
           this.fail(e, `\`Cmd.delay\` takes its key as a string literal`, "NS1027");
         }
-        if (keyArg.text.length > 255) this.fail(keyArg, "Cmd.delay key over 255 bytes");
+        if (utf8ByteLength(keyArg.text) > 255) this.fail(keyArg, "Cmd.delay key over 255 bytes");
         const msArg = e.arguments[1];
         if (!msArg) this.fail(e, "Cmd.delay interval (milliseconds)");
         // The engine bound is 1ms..one year; a compile-time-known interval
@@ -2125,8 +2171,54 @@ export class Emitter {
       if (method === "audioPlay") {
         return this.emitAudioPlayCmd(e, ctx);
       }
+      if (method === "imageLoad") {
+        return this.emitImageLoadCmd(e, ctx);
+      }
+      if (method === "imageCancel") {
+        const idArg = e.arguments[0];
+        if (!idArg) this.fail(e, "`Cmd.imageCancel` id (the model-owned numeric ImageId)", "NS1027");
+        // The same literal gate as imageLoad: an id no load could ever
+        // park under has nothing to cancel — stop the build instead of
+        // shipping a certain runtime no-op. Dynamic ids stay the host's
+        // (an unknown id is the documented no-op).
+        const idLiteral = this.numberLiteralValue(idArg);
+        if (idLiteral !== null && !(Number.isSafeInteger(idLiteral) && idLiteral >= 1)) {
+          this.fail(idArg, `\`Cmd.imageCancel\` id ${idLiteral} is not a positive integer ImageId below 2^53`, "NS1030");
+        }
+        const id = this.emitExpr(idArg, ctx, { k: "f64" }).code;
+        return `rt.cmdImageCancel(${id})`;
+      }
+      if (method === "imageUnregister") {
+        const idArg = e.arguments[0];
+        if (!idArg) this.fail(e, "`Cmd.imageUnregister` id (the model-owned numeric ImageId)", "NS1027");
+        // The same literal gate as imageLoad/imageCancel: an id no load
+        // could ever register under has nothing to unregister — stop the
+        // build instead of shipping a certain runtime no-op. Dynamic ids
+        // stay the host's (an unregistered id is the documented no-op).
+        const idLiteral = this.numberLiteralValue(idArg);
+        if (idLiteral !== null && !(Number.isSafeInteger(idLiteral) && idLiteral >= 1)) {
+          this.fail(idArg, `\`Cmd.imageUnregister\` id ${idLiteral} is not a positive integer ImageId below 2^53`, "NS1030");
+        }
+        const id = this.emitExpr(idArg, ctx, { k: "f64" }).code;
+        return `rt.cmdImageUnregister(${id})`;
+      }
       if (method in AUDIO_VERBS) {
         return this.emitAudioCtlCmd(e, method, ctx);
+      }
+      if (method === "showWindow") {
+        // Window labels are declarations (app.zon / the scene), so the
+        // verb takes the label as a string literal — the same discipline
+        // effect keys ride (NS1027).
+        const labelArg = e.arguments[0];
+        if (!labelArg || !ts.isStringLiteral(labelArg)) {
+          this.fail(e, `\`Cmd.showWindow\` takes the declared window label as a string literal`, "NS1027");
+        }
+        if (utf8ByteLength(labelArg.text) > 255) this.fail(labelArg, "Cmd.showWindow label over 255 bytes");
+        return `rt.cmdWindowShow("${escapeZigString(labelArg.text)}")`;
+      }
+      if (method === "quitApp") {
+        if (e.arguments.length !== 0) this.fail(e, "Cmd.quitApp takes no arguments");
+        return "rt.cmdQuitApp()";
       }
       if (method === "batch") {
         const arr = e.arguments[0];
@@ -2137,7 +2229,7 @@ export class Emitter {
       }
       this.fail(
         e,
-        `Cmd.${method} (the v2 command set is none, persist, now, host, request, cancel, readFile, writeFile, fetch, clipboardWrite, clipboardRead, delay, spawn, audioPlay, audioPause, audioResume, audioStop, audioSeek, audioSetVolume, batch)`,
+        `Cmd.${method} (the v3 command set is none, persist, now, host, request, cancel, readFile, writeFile, fetch, clipboardWrite, clipboardRead, delay, spawn, audioPlay, audioPause, audioResume, audioStop, audioSeek, audioSetVolume, showWindow, quitApp, imageLoad, imageCancel, imageUnregister, batch)`,
       );
     }
     this.fail(expr, "command expression (Cmd values are built inline from the Cmd.* factories)");
@@ -2179,7 +2271,7 @@ export class Emitter {
         );
       }
       if (p.name.text === "key") {
-        if (v.text.length > 255) this.fail(v, "Cmd.request key over 255 bytes");
+        if (utf8ByteLength(v.text) > 255) this.fail(v, "Cmd.request key over 255 bytes");
         key = v.text;
       } else if (p.name.text === "ok") ok = v;
       else if (p.name.text === "err") err = v;
@@ -2311,7 +2403,7 @@ export class Emitter {
         );
       }
       if (name === "key") {
-        if (v.text.length > 255) this.fail(v, "Cmd.spawn key over 255 bytes");
+        if (utf8ByteLength(v.text) > 255) this.fail(v, "Cmd.spawn key over 255 bytes");
         key = v.text;
       } else if (name === "line") line = v;
       else if (name === "exit") exit = v;
@@ -2346,7 +2438,7 @@ export class Emitter {
     if (!keyArg || !ts.isStringLiteral(keyArg)) {
       this.fail(e, `\`Cmd.audioPlay\` takes its key as a string literal`, "NS1027");
     }
-    if (keyArg.text.length > 255) this.fail(keyArg, "Cmd.audioPlay key over 255 bytes");
+    if (utf8ByteLength(keyArg.text) > 255) this.fail(keyArg, "Cmd.audioPlay key over 255 bytes");
 
     let source = e.arguments[1];
     while (source && (ts.isParenthesizedExpression(source) || ts.isAsExpression(source) || ts.isSatisfiesExpression(source))) source = source.expression;
@@ -2414,6 +2506,144 @@ export class Emitter {
     return `rt.cmdAudioPlay("${escapeZigString(keyArg.text)}", ${tag}, ${audio_path}, ${url}, ${cache_path}, ${expected})`;
   }
 
+  /// `Cmd.imageLoad(id, source, route)`: the app's numeric ImageId (any
+  /// number expression — ids are model data), an inline
+  /// `{ path?, url?, cachePath?, expectedBytes? }` source (at least one of
+  /// path/url), and the `{ event }` routing whose arm carries the five
+  /// SDK-fixed image result fields.
+  private emitImageLoadCmd(e: ts.CallExpression, ctx: Ctx): string {
+    const idArg = e.arguments[0];
+    if (!idArg) this.fail(e, "`Cmd.imageLoad` id (the model-owned numeric ImageId)", "NS1027");
+    // A compile-time-known id the engine is certain to refuse stops the
+    // build; dynamic ids stay the host's to validate through the
+    // "rejected" result state. The bound is strictly BELOW 2^53
+    // (Number.isSafeInteger for a positive value): 2^53 itself is the
+    // first f64 that aliases a neighbor (2^53 + 1), so the host rejects
+    // it too rather than guess which integer the app meant.
+    const idLiteral = this.numberLiteralValue(idArg);
+    if (idLiteral !== null && !(Number.isSafeInteger(idLiteral) && idLiteral >= 1)) {
+      this.fail(idArg, `\`Cmd.imageLoad\` id ${idLiteral} is not a positive integer ImageId below 2^53`, "NS1030");
+    }
+    const id = this.emitExpr(idArg, ctx, { k: "f64" }).code;
+
+    let source = e.arguments[1];
+    while (source && (ts.isParenthesizedExpression(source) || ts.isAsExpression(source) || ts.isSatisfiesExpression(source))) source = source.expression;
+    if (!source || !ts.isObjectLiteralExpression(source)) {
+      this.fail(
+        e.arguments[1] ?? e,
+        `\`Cmd.imageLoad\` takes an inline \`{ path?, url?, cachePath?, expectedBytes? }\` source object`,
+        "NS1029",
+      );
+    }
+    let image_path = '""';
+    let url = '""';
+    let cache_path = '""';
+    let expected = "0";
+    let has_source = false;
+    for (const p of source.properties) {
+      if (!ts.isPropertyAssignment(p) || !ts.isIdentifier(p.name)) {
+        this.fail(p, `\`Cmd.imageLoad\` source member \`${p.getText()}\` is not a plain property`, "NS1029");
+      }
+      const name = p.name.text;
+      if (name === "path") {
+        image_path = this.effectBytesArg(e, p.initializer, "Cmd.imageLoad path", MAX_IMAGE_PATH_BYTES, ctx);
+        has_source = true;
+      } else if (name === "url") {
+        url = this.effectBytesArg(e, p.initializer, "Cmd.imageLoad url", MAX_URL_BYTES, ctx);
+        has_source = true;
+      } else if (name === "cachePath") {
+        cache_path = this.effectBytesArg(e, p.initializer, "Cmd.imageLoad cachePath", MAX_IMAGE_PATH_BYTES, ctx);
+      } else if (name === "expectedBytes") {
+        // A byte count is a whole number: file sizes have no fractional
+        // bytes, and a fractional value would truncate on the host into
+        // a size the app never declared — cache verification against
+        // the wrong size re-downloads on every launch. The bound is the
+        // id gate's (Number.isSafeInteger): past 2^53 the f64 wire
+        // cannot carry the count exactly. Dynamic values stay the
+        // host's, which maps unrepresentable counts to "unknown size".
+        const literal = this.numberLiteralValue(p.initializer);
+        if (literal !== null && !(Number.isSafeInteger(literal) && literal >= 0)) {
+          this.fail(p.initializer, `\`Cmd.imageLoad\` expectedBytes ${literal} is not a whole-number byte count below 2^53`, "NS1030");
+        }
+        expected = this.emitExpr(p.initializer, ctx, { k: "f64" }).code;
+      } else {
+        this.fail(p, `\`Cmd.imageLoad\` source member \`${name}\``, "NS1029");
+      }
+    }
+    if (!has_source) {
+      this.fail(source, `\`Cmd.imageLoad\` source without a \`path\` or a \`url\` — nothing could load`, "NS1029");
+    }
+
+    let route = e.arguments[2];
+    while (route && (ts.isParenthesizedExpression(route) || ts.isAsExpression(route) || ts.isSatisfiesExpression(route))) route = route.expression;
+    if (!route || !ts.isObjectLiteralExpression(route)) {
+      this.fail(e.arguments[2] ?? e, `\`Cmd.imageLoad\` routing is an inline \`{ event }\` object`, "NS1027");
+    }
+    let event: ts.StringLiteral | null = null;
+    for (const p of route.properties) {
+      if (!ts.isPropertyAssignment(p) || !ts.isIdentifier(p.name)) {
+        this.fail(p, `\`Cmd.imageLoad\` routing member \`${p.getText()}\` is not a plain property`, "NS1027");
+      }
+      let v: ts.Expression = p.initializer;
+      while (ts.isParenthesizedExpression(v) || ts.isAsExpression(v) || ts.isSatisfiesExpression(v)) v = v.expression;
+      if (p.name.text !== "event") {
+        this.fail(p, `\`Cmd.imageLoad\` routing member \`${p.name.text}\``, "NS1027");
+      }
+      if (!ts.isStringLiteral(v)) {
+        this.fail(p.initializer, `\`Cmd.imageLoad\` event arm is not a string literal`, "NS1027");
+      }
+      event = v;
+    }
+    if (!event) this.fail(route, `\`Cmd.imageLoad\` routing without an \`event\` arm`, "NS1027");
+    const tag = this.imageEventArmTag(event, ctx);
+    return `rt.cmdImageLoad(${id}, ${tag}, ${image_path}, ${url}, ${cache_path}, ${expected})`;
+  }
+
+  /// Resolve the image result arm: exactly the five SDK-fixed fields,
+  /// matched by NAME — id (a number: the requested ImageId echoed
+  /// verbatim), state (a named literal-union alias carrying exactly the
+  /// fifteen image states, any order), width/height/status (numbers).
+  private imageEventArmTag(arg: ts.StringLiteral, ctx: Ctx): string {
+    const unionName = ctx.cmdReturn!.msgUnion;
+    const info = this.table.unions.get(unionName);
+    if (!info) this.fail(arg, `unknown union ${unionName}`);
+    const arm = info.arms.find((a) => a.tag === arg.text);
+    if (!arm) {
+      this.fail(arg, `routing target \`${arg.text}\` is not an arm of ${unionName}`, "NS1027");
+    }
+    const shape =
+      "the five image result fields — id: number (the echoed ImageId), state (a named alias of exactly " +
+      IMAGE_STATES.map((s) => `"${s}"`).join(" | ") +
+      "), width: number, height: number, status: number";
+    const fieldsByName = new Map(arm.fields.map((f) => [f.tsName, f]));
+    const isNumber = (k: string): boolean => k === "number" || k === "i64" || k === "f64";
+    const id = fieldsByName.get("id");
+    const state = fieldsByName.get("state");
+    const width = fieldsByName.get("width");
+    const height = fieldsByName.get("height");
+    const status = fieldsByName.get("status");
+    const stateOk =
+      state !== undefined &&
+      state.type.k === "enum" &&
+      state.type.members.length === IMAGE_STATES.length &&
+      IMAGE_STATES.every((s) => state.type.k === "enum" && state.type.members.includes(s));
+    const matches =
+      arm.fields.length === 5 &&
+      stateOk &&
+      id !== undefined &&
+      isNumber(id.type.k) &&
+      width !== undefined &&
+      isNumber(width.type.k) &&
+      height !== undefined &&
+      isNumber(height.type.k) &&
+      status !== undefined &&
+      isNumber(status.type.k);
+    if (!matches) {
+      this.fail(arg, `routing target \`${arg.text}\` does not carry ${shape}`, "NS1027");
+    }
+    return `@intFromEnum(std.meta.Tag(${unionName}).${zigId(arg.text)})`;
+  }
+
   /// Resolve the audio event arm: exactly the six SDK-fixed fields, matched
   /// by NAME — state (a named literal-union alias carrying exactly the six
   /// audio states, any order), positionMs/durationMs (numbers), playing/
@@ -2470,7 +2700,7 @@ export class Emitter {
     if (!keyArg || !ts.isStringLiteral(keyArg)) {
       this.fail(e, `\`Cmd.${method}\` takes its key as a string literal`, "NS1027");
     }
-    if (keyArg.text.length > 255) this.fail(keyArg, `Cmd.${method} key over 255 bytes`);
+    if (utf8ByteLength(keyArg.text) > 255) this.fail(keyArg, `Cmd.${method} key over 255 bytes`);
     let value = "0";
     if (method === "audioSeek") {
       const msArg = e.arguments[1];
@@ -2539,7 +2769,10 @@ export class Emitter {
   }
 
   /// The byte length of a compile-time `asciiBytes("...")` literal; null
-  /// for everything dynamic.
+  /// for everything dynamic. Counted as UTF-8 bytes: for the ASCII text
+  /// the intrinsic is contracted to carry the two counts agree, and for
+  /// text that violates the contract the emitted Zig literal holds the
+  /// UTF-8 bytes, so this is the length the engine bound actually sees.
   private literalBytesLength(arg: ts.Expression): number | null {
     let e = arg;
     while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) e = e.expression;
@@ -2547,7 +2780,7 @@ export class Emitter {
     const decl = this.tast.declarationOf(e.expression);
     if (!decl || !this.isSdkIntrinsic(decl, "asciiBytes")) return null;
     const inner = e.arguments[0];
-    return inner && ts.isStringLiteral(inner) ? inner.text.length : null;
+    return inner && ts.isStringLiteral(inner) ? utf8ByteLength(inner.text) : null;
   }
 
   /// The numeric value of a compile-time number literal (unary minus
@@ -2818,7 +3051,7 @@ export class Emitter {
         if (!keyArg || !ts.isStringLiteral(keyArg)) {
           this.fail(e, `\`Sub.timer\` takes its key as a string literal`, "NS1027");
         }
-        if (keyArg.text.length > 255) this.fail(keyArg, "Sub.timer key over 255 bytes");
+        if (utf8ByteLength(keyArg.text) > 255) this.fail(keyArg, "Sub.timer key over 255 bytes");
         const everyArg = e.arguments[1];
         if (!everyArg) this.fail(e, "Sub.timer interval (milliseconds)");
         const every = this.emitExpr(everyArg, ctx, { k: "f64" }).code;
@@ -8709,6 +8942,16 @@ function f64Literal(v: number): string {
   if (Object.is(v, -0)) return "-0.0";
   const s = String(v);
   return /[.eE]/.test(s) ? s : `${s}.0`;
+}
+
+/// The UTF-8 byte length of literal text. The wire's length prefixes
+/// count BYTES, and the emitted Zig string literal carries the text as
+/// UTF-8, so every gate on a literal must count bytes too: `.length`
+/// counts UTF-16 code units and would pass a 200-character CJK name
+/// that arrives as 600 bytes, straight past the teaching and into the
+/// runtime's 255-byte length prefix.
+function utf8ByteLength(s: string): number {
+  return Buffer.byteLength(s, "utf8");
 }
 
 function escapeZigString(s: string): string {

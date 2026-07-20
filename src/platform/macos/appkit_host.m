@@ -301,6 +301,17 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 @property(nonatomic, assign) BOOL observesContentLayout;
 @end
 
+/// NSApp's delegate, installed by runWithCallback: — this host
+/// otherwise drives NSApplication entirely through notification
+/// observers, and staying that way for activation keeps those events
+/// single-sourced (a delegate implementing applicationDidBecomeActive:
+/// would ALSO receive the notification, double-emitting). The one job
+/// here is the Dock-icon reopen: with no window visible, re-show the
+/// windows the .hide close policy hid.
+@interface NativeSdkAppDelegate : NSObject <NSApplicationDelegate>
+@property(nonatomic, assign) NativeSdkAppKitHost *host;
+@end
+
 @interface NativeSdkWebView : WKWebView <NSDraggingDestination>
 @property(nonatomic, strong) NSArray<NSValue *> *coveredMouseRects;
 @property(nonatomic, assign) NativeSdkAppKitHost *host;
@@ -569,6 +580,7 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 @property(nonatomic, assign) double pendingScrollDriverOffsetY;
 @property(nonatomic, assign) uint64_t scrollDriverEventLastEmitNs;
 @property(nonatomic, assign) BOOL controlClickActive;
+@property(nonatomic, assign) BOOL pinchGestureActive;
 - (void)configureWithHost:(NativeSdkAppKitHost *)host windowId:(uint64_t)windowId label:(NSString *)label;
 - (BOOL)isAvailable;
 - (void)updateDrawableSize;
@@ -613,6 +625,8 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 - (void)emitQueuedPointerMotionInputEvent;
 - (void)queueScrollInputEvent:(NSEvent *)event deltaX:(double)deltaX deltaY:(double)deltaY;
 - (void)emitQueuedScrollInputEvent;
+- (void)emitPinchInputEventWithKind:(NSInteger)kind event:(NSEvent *)event magnification:(double)magnification;
+- (void)emitPinchChangeForEvent:(NSEvent *)event;
 - (void)emitInputEventWithKind:(NSInteger)kind point:(NSPoint)point timestampNs:(uint64_t)timestampNs modifiers:(uint32_t)modifiers keyText:(NSString *)keyText inputText:(NSString *)inputText button:(NSInteger)button deltaX:(double)deltaX deltaY:(double)deltaY;
 - (void)emitSyntheticKeyDownWithKey:(NSString *)key modifiers:(uint32_t)modifiers;
 - (void)updateSurfaceTrackingArea;
@@ -659,6 +673,20 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 /// color, packed RGBA8 per window — so residual gaps (resize slack,
 /// titlebar bands) show the app's background, never a blank default.
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *windowClearColors;
+/// close_policy per window (0 = quit, the default; 1 = hide). Applied
+/// by native_sdk_appkit_set_window_close_policy right after create —
+/// the delegate's windowShouldClose: consults it, so the user's close
+/// affordance hides a .hide window instead of closing it.
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *windowClosePolicies;
+/// Windows currently hidden BY their .hide close policy — the set the
+/// Dock reopen re-shows, and the truth emitWindowFrameForWindowId's
+/// hidden flag reports. Ordinary orderOut/minimize states never enter
+/// it.
+@property(nonatomic, strong) NSMutableSet<NSNumber *> *policyHiddenWindows;
+/// Strong ref for NSApp.delegate (which is unretained): the tiny
+/// delegate that turns a Dock-icon reopen into re-showing
+/// policy-hidden windows.
+@property(nonatomic, strong) id reopenDelegate;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, WKWebView *> *childWebViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSView *> *nativeViews;
 /// App-owned NSViews adopted into native view containers (native-surface
@@ -761,6 +789,11 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 @property(nonatomic, assign) void *context;
 @property(nonatomic, assign) void *bridgeContext;
 @property(nonatomic, assign) BOOL didShutdown;
+/* A quit verb that arrived before [NSApp run] (see
+ * native_sdk_appkit_request_stop): parked here, drained at top level
+ * by runWithCallback's drainPendingPreRunStop calls once the pre-run
+ * dispatch that carried it has returned. */
+@property(nonatomic, assign) BOOL pendingPreRunStop;
 @property(nonatomic, assign) BOOL observesApplicationActivation;
 @property(nonatomic, assign) BOOL observesAppearanceChanges;
 @property(nonatomic, assign) NSInteger bridgeFrameKeepalive;
@@ -780,6 +813,9 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 - (void)applyWindowClearColor:(uint64_t)windowId red:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue alpha:(uint8_t)alpha;
 - (void)focusWindowWithId:(uint64_t)windowId;
 - (void)closeWindowWithId:(uint64_t)windowId;
+- (void)hideWindowWithId:(uint64_t)windowId;
+- (void)showWindowWithId:(uint64_t)windowId;
+- (BOOL)reopenPolicyHiddenWindows;
 - (BOOL)startWindowDragWithId:(uint64_t)windowId;
 - (BOOL)chromeInsetsForWindowId:(uint64_t)windowId top:(double *)top left:(double *)left bottom:(double *)bottom right:(double *)right buttonsX:(double *)buttonsX buttonsY:(double *)buttonsY buttonsWidth:(double *)buttonsWidth buttonsHeight:(double *)buttonsHeight;
 - (WKWebView *)ensureMainWebViewForWindowId:(uint64_t)windowId;
@@ -840,6 +876,7 @@ static NSMutableDictionary *NativeSdkCredentialQuery(NSString *service, NSString
 - (void)setMenusWithTitles:(const char *const *)menuTitles titleLengths:(const size_t *)menuTitleLengths count:(size_t)menuCount itemMenuIndices:(const uint32_t *)itemMenuIndices itemLabels:(const char *const *)itemLabels itemLabelLengths:(const size_t *)itemLabelLengths itemCommands:(const char *const *)itemCommands itemCommandLengths:(const size_t *)itemCommandLengths itemKeys:(const char *const *)itemKeys itemKeyLengths:(const size_t *)itemKeyLengths itemModifiers:(const uint32_t *)itemModifiers itemSeparators:(const int *)itemSeparators itemEnabled:(const int *)itemEnabled itemChecked:(const int *)itemChecked itemCount:(size_t)itemCount;
 - (void)runWithCallback:(native_sdk_appkit_event_callback_t)callback context:(void *)context;
 - (void)stop;
+- (BOOL)drainPendingPreRunStop;
 - (void)emitEvent:(native_sdk_appkit_event_t)event;
 - (BOOL)emitDroppedFileURLs:(NSArray<NSURL *> *)urls windowId:(uint64_t)windowId;
 - (void)startApplicationActivationObservers;
@@ -1019,6 +1056,22 @@ static void NativeSdkEmitGpuSurfaceResizes(NSView *view) {
     return [self.host emitDroppedFileURLs:urls windowId:self.windowId];
 }
 
+// close_policy .hide: the USER's close affordance (the red button,
+// cmd+W — anything routed through performClose:) hides the window
+// instead of closing it, and the app keeps running behind its status
+// item. Runtime-initiated closes bypass this hook deliberately
+// (closeWindowWithId: calls -close directly for .hide windows), so an
+// app that decides to really close its window still can. A future
+// .event tier would land here too — the delegate forwarding the close
+// request to the model instead of deciding — the enum keeps that room.
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    NSNumber *policy = self.host.windowClosePolicies[@(self.windowId)];
+    if (policy.intValue != 1) return YES;
+    [self.host hideWindowWithId:self.windowId];
+    return NO;
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     if (self.observesContentLayout) {
@@ -1026,6 +1079,10 @@ static void NativeSdkEmitGpuSurfaceResizes(NSView *view) {
         [window removeObserver:self forKeyPath:@"contentLayoutRect"];
         self.observesContentLayout = NO;
     }
+    // A really-closing window is closed, not hidden: leave the
+    // policy-hidden set before the frame emit so open=false never
+    // carries a stale hidden=true.
+    [self.host.policyHiddenWindows removeObject:@(self.windowId)];
     [self.host emitWindowFrameForWindowId:self.windowId open:NO];
     [self.host closeWebViewsInWindow:self.windowId];
     [self.host closeNativeViewsInWindow:self.windowId];
@@ -1038,10 +1095,25 @@ static void NativeSdkEmitGpuSurfaceResizes(NSView *view) {
     [self.host.windowLabels removeObjectForKey:key];
     [self.host.deferredShowWindows removeObjectForKey:key];
     [self.host.windowClearColors removeObjectForKey:key];
+    [self.host.windowClosePolicies removeObjectForKey:key];
     if (self.host.windows.count == 0) {
         [self.host emitShutdown];
         [self.host stop];
     }
+}
+
+@end
+
+@implementation NativeSdkAppDelegate
+
+// Clicking the Dock icon with every window gone from the glass: when
+// policy-hidden windows exist, re-show them and answer NO (the reopen
+// is handled); otherwise answer YES so AppKit keeps its default
+// behavior (deminiaturizing, ordering in) untouched.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    if (flag) return YES;
+    return ![self.host reopenPolicyHiddenWindows];
 }
 
 @end
@@ -1760,19 +1832,122 @@ static NSMutableDictionary<NSNumber *, id> *NativeSdkRegisteredFontDescriptors(v
     return table;
 }
 
-// The registered face for a canvas font id at `size`, or nil when the id
-// has no registered face. Checked BEFORE the built-in candidates and
-// their cache so a registered id can never be masked by a font resolved
-// for that id earlier (ids are engine-validated and permanent, so cached
-// NSFonts here never go stale).
-static NSFont *NativeSdkRegisteredFontForId(unsigned long long value, CGFloat size) {
-    NSMutableDictionary<NSNumber *, id> *table = NativeSdkRegisteredFontDescriptors();
-    static NSMutableDictionary<NSString *, NSFont *> *sizeCache = nil;
+// The per-(id, size) NSFont cache for registered faces, keyed "id/size".
+// Ids are permanent within ONE runtime (`error.FontIdInUse` guards
+// re-use for a runtime's lifetime), but this cache is per-PROCESS and
+// runtimes are not: an embedder that destroys its runtime
+// (`Runtime.deinit`) and registers a DIFFERENT face under the same
+// valid id in a new runtime is inside the documented lifecycle. Entries
+// therefore go stale exactly when an id's descriptor is (re)installed,
+// so `native_sdk_appkit_register_font` evicts the id's cached sizes
+// before installing the new descriptor. The measured-width NSCache
+// (`NativeSdkMeasuredWidthCache`) goes stale at the same moment but
+// cannot be prefix-evicted (NSCache does not enumerate keys), so it is
+// invalidated by registration token instead — see
+// NativeSdkRegisteredFontTokens below. Accessed only under the
+// descriptor table's @synchronized guard, like the descriptors.
+static NSMutableDictionary<NSString *, NSFont *> *NativeSdkRegisteredFontSizeCache(void) {
+    static NSMutableDictionary<NSString *, NSFont *> *cache = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        sizeCache = [[NSMutableDictionary alloc] init];
+        cache = [[NSMutableDictionary alloc] init];
     });
+    return cache;
+}
+
+// Per-id registration tokens, the invalidation handle for the
+// measured-width NSCache (`NativeSdkMeasuredWidthCache`). That
+// cache has the same lifetime hazard as the size cache above (per-
+// process cache, per-runtime id permanence) but no way to evict an
+// id's entries — NSCache cannot enumerate keys — so every registration
+// stamps its id with the next value of ONE process-global monotonic
+// counter and the width-cache key includes the stamp. Tokens never
+// repeat, so no registration can ever reach widths a previous life of
+// its id cached (re-registration leaves those unreachable entries to
+// age out under the cache's count limit; unregistration clears the
+// cache outright — see `native_sdk_appkit_unregister_font`) — which is
+// exactly what makes an id's record REMOVABLE at unregister, retaining
+// zero state per retired id.
+// A per-id bump counter could not offer that: deleting a per-id count
+// would let a future registration of the id restart at 1 and collide
+// with the retired life's still-cached widths, so retired ids would
+// each pin a record for the process lifetime. Ids never registered
+// (the built-in faces) have no record and measure under token 0 — the
+// same value an unregistered id returns to, honest because both states
+// resolve through the same built-in candidates. Accessed only under
+// the descriptor table's @synchronized guard, like the descriptors.
+static NSMutableDictionary<NSNumber *, NSNumber *> *NativeSdkRegisteredFontTokens(void) {
+    static NSMutableDictionary<NSNumber *, NSNumber *> *table = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = [[NSMutableDictionary alloc] init];
+    });
+    return table;
+}
+
+// The process-global registration token counter: pre-incremented at
+// every registration, so 0 is never a live token and stays the honest
+// "no registered face" value. Mutated only under the descriptor
+// table's @synchronized guard, like every table here.
+static unsigned long long NativeSdkRegisteredFontTokenCounter = 0;
+
+// The measured-width NSCache `native_sdk_appkit_measure_text` memoizes
+// shaped widths in, hoisted out of that function (exactly the shared-
+// accessor shape the NSFont size cache above took) so
+// `native_sdk_appkit_unregister_font` can reach it at teardown: a
+// retiring token's entries can never be SERVED again (tokens never
+// repeat) but a function-local static left them RESIDENT — up to the
+// full count limit of keys, each carrying the measured text itself —
+// until memory pressure. NSCache is thread-safe, so unlike the
+// dictionaries above this cache is deliberately NOT confined to the
+// descriptor table's @synchronized guard: measure_text shapes outside
+// the critical section on purpose (see the snapshot comment) and
+// re-enters the guard only to recheck the token before a
+// registered-token write (see the recheck comment in measure_text).
+static NSCache<NSString *, NSNumber *> *NativeSdkMeasuredWidthCache(void) {
+    static NSCache<NSString *, NSNumber *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 16384;
+    });
+    return cache;
+}
+
+// The id's current registration token AND the registered face that
+// token resolves to, snapshotted under ONE acquisition of the
+// descriptor table's @synchronized guard. The pair must be atomic
+// because measure_text keys its width memoization by (id, token): with
+// the token read and the face resolved under SEPARATE acquisitions, a
+// registration landing between them pairs token 0 with the NEW
+// registered face and caches a registered-face width under the
+// reusable token-0 key — served again after the registration is torn
+// down, when token 0 honestly means built-in resolution. One critical
+// section makes a torn pair unrepresentable; the width computation
+// itself stays outside the lock (see measure_text), because a
+// stale-but-consistent pair is harmless: measure_text rechecks the
+// token under the guard before caching, so a pair retired mid-shape
+// is never even written. Returns nil with
+// *out_token = 0 when the id holds no registration, so token 0 only
+// ever pairs with built-in resolution. (A registered descriptor whose
+// CTFont creation fails also answers nil, under its live token: the
+// built-in fallback then caches under that token — still one
+// consistent resolution per registration life, since the failure is a
+// property of the installed descriptor.)
+//
+// The registered-face NSFonts cached here stay honest because
+// registration evicts an id's entries when its descriptor changes (see
+// NativeSdkRegisteredFontSizeCache) — an id is only permanent within
+// one runtime, and this cache outlives runtimes. Registered faces are
+// checked BEFORE the built-in candidates and their cache so a
+// registered id can never be masked by a font resolved for that id
+// earlier.
+static NSFont *NativeSdkRegisteredFontSnapshot(unsigned long long value, CGFloat size, unsigned long long *out_token) {
+    NSMutableDictionary<NSNumber *, id> *table = NativeSdkRegisteredFontDescriptors();
+    NSMutableDictionary<NSString *, NSFont *> *sizeCache = NativeSdkRegisteredFontSizeCache();
     @synchronized (table) {
+        NSNumber *tokenNumber = NativeSdkRegisteredFontTokens()[@(value)];
+        *out_token = tokenNumber ? tokenNumber.unsignedLongLongValue : 0;
         id descriptorObject = table[@(value)];
         if (!descriptorObject) return nil;
         NSString *key = [NSString stringWithFormat:@"%llu/%.3f", value, (double)size];
@@ -1786,36 +1961,133 @@ static NSFont *NativeSdkRegisteredFontForId(unsigned long long value, CGFloat si
     }
 }
 
+// The registered face for a canvas font id at `size`, or nil when the id
+// has no registered face — the snapshot above for callers that resolve
+// but do not memoize by token (packet drawing, the advances batch).
+static NSFont *NativeSdkRegisteredFontForId(unsigned long long value, CGFloat size) {
+    unsigned long long token = 0;
+    return NativeSdkRegisteredFontSnapshot(value, size, &token);
+}
+
 // Engine-validated TrueType bytes for a registered canvas font id: parse
 // them into a font descriptor once and key it by id, so measurement and
 // packet text drawing resolve the id to this exact face. Returns 1 on
 // success, 0 when CoreText rejects the data — the engine already parsed
 // the face, so a rejection here is surfaced as a loud registration
-// error engine-side, never a silent fallback at draw time.
-int native_sdk_appkit_register_font(uint64_t font_id, const uint8_t *bytes, size_t bytes_len) {
-    if (font_id == 0 || !bytes || bytes_len == 0) return 0;
+// error engine-side, never a silent fallback at draw time. On success
+// `*out_token` reports the registration token minted below — the
+// ownership handle unregister_font matches against, so a teardown can
+// only remove the registration it owns.
+int native_sdk_appkit_register_font(uint64_t font_id, const uint8_t *bytes, size_t bytes_len, uint64_t *out_token) {
+    if (out_token) *out_token = 0;
+    if (font_id == 0 || !bytes || bytes_len == 0 || !out_token) return 0;
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:bytes length:bytes_len];
         CTFontDescriptorRef descriptor = CTFontManagerCreateFontDescriptorFromData((__bridge CFDataRef)data);
         if (!descriptor) return 0;
         NSMutableDictionary<NSNumber *, id> *table = NativeSdkRegisteredFontDescriptors();
         @synchronized (table) {
+            // Evict the id's cached NSFonts BEFORE installing the new
+            // descriptor: the process may still hold fonts a PREVIOUS
+            // runtime resolved for this id (ids are per-runtime
+            // permanent, the cache is per-process), and serving them
+            // would measure and draw the old face under the new id.
+            NSMutableDictionary<NSString *, NSFont *> *sizeCache = NativeSdkRegisteredFontSizeCache();
+            NSString *stalePrefix = [NSString stringWithFormat:@"%llu/", (unsigned long long)font_id];
+            NSArray<NSString *> *cachedKeys = sizeCache.allKeys;
+            for (NSString *cachedKey in cachedKeys) {
+                if ([cachedKey hasPrefix:stalePrefix]) [sizeCache removeObjectForKey:cachedKey];
+            }
+            // The measured-width cache holds the same stale state but
+            // cannot be enumerated for eviction, so stamp the id with a
+            // fresh process-global token instead: width-cache keys
+            // include the token, tokens never repeat, and everything
+            // cached under any previous stamp becomes unreachable. The
+            // stamp doubles as the registration's ownership token,
+            // reported to the caller so its teardown can name exactly
+            // this registration.
+            unsigned long long token = ++NativeSdkRegisteredFontTokenCounter;
+            NativeSdkRegisteredFontTokens()[@(font_id)] = @(token);
             table[@(font_id)] = (__bridge_transfer id)descriptor;
+            *out_token = token;
         }
         return 1;
     }
 }
 
-// Resolves a canvas font id to the NSFont presentation draws with. Both
-// packet text drawing and native_sdk_appkit_measure_text go through this
-// single function so measured layout and drawn glyphs share font
-// resolution. Ids 3-6 are the reserved sans span variants (medium, bold,
-// italic, bold italic); everything else keeps the regular sans/mono
-// candidates. Registered faces win first (see above). Resolved
-// built-in fonts are cached per (font id, size).
-static NSFont *NativeSdkFontForFontId(unsigned long long value, CGFloat size) {
-    NSFont *registered = NativeSdkRegisteredFontForId(value, size);
-    if (registered) return registered;
+// Teardown twin of the registration above, called by Runtime.deinit for
+// each id the dying runtime registered: font ids are per-runtime but
+// every table here is per-process, so without this removal an embedder
+// cycling runtimes with fresh ids grows the descriptor table (and its
+// caches) for the process lifetime. Removal drops EVERYTHING the
+// registration installed: the id's cached NSFonts (the same prefix
+// eviction re-registration runs), the id's registration token record,
+// the descriptor itself, and — by clearing the measured-width NSCache
+// wholesale, the only eviction NSCache permits — the widths measured
+// under the retiring token. Zero retained state per retired id, so
+// runtime cycles truly do not accumulate host entries. Deleting the
+// token record (rather than bumping it) is safe precisely because
+// tokens come from one process-global monotonic counter: a future
+// registration of this id takes a fresh, never-repeated token, so no
+// per-id record has to survive to keep this life's width-cache keys
+// unreachable. An id
+// with no installed descriptor (never registered host-side, or already
+// returned) is a no-op accept.
+//
+// Removal is token-guarded: `token` is the ownership handle the id's
+// register call reported, and state comes out ONLY while the id's
+// current registration still carries it. Font ids are per-runtime while
+// this state is per-process, so a later runtime may have re-registered
+// the id (last wins — its face is the live one measurement and drawing
+// resolve); an id-keyed removal here would let the OLDER runtime's
+// deinit delete the newer runtime's descriptor and caches, dropping its
+// host text to the default family while its engine still holds the
+// face. A stale token is a no-op accept, not an error: the registration
+// it owned is already gone, which is exactly the state its owner asked
+// this call to establish.
+int native_sdk_appkit_unregister_font(uint64_t font_id, uint64_t token) {
+    if (font_id == 0) return 0;
+    @autoreleasepool {
+        NSMutableDictionary<NSNumber *, id> *table = NativeSdkRegisteredFontDescriptors();
+        @synchronized (table) {
+            NSNumber *current = NativeSdkRegisteredFontTokens()[@(font_id)];
+            if (!current || current.unsignedLongLongValue != token) return 1;
+            NSMutableDictionary<NSString *, NSFont *> *sizeCache = NativeSdkRegisteredFontSizeCache();
+            NSString *stalePrefix = [NSString stringWithFormat:@"%llu/", (unsigned long long)font_id];
+            NSArray<NSString *> *cachedKeys = sizeCache.allKeys;
+            for (NSString *cachedKey in cachedKeys) {
+                if ([cachedKey hasPrefix:stalePrefix]) [sizeCache removeObjectForKey:cachedKey];
+            }
+            [NativeSdkRegisteredFontTokens() removeObjectForKey:@(font_id)];
+            [table removeObjectForKey:@(font_id)];
+            // The retiring token's measured widths can never be served
+            // again (tokens never repeat) but would otherwise stay
+            // resident until memory pressure. NSCache cannot enumerate
+            // keys, so a per-id eviction is impossible and clearing the
+            // WHOLE cache is the only honest release. The collateral is
+            // cheap where it lands: unregistration is a teardown-
+            // frequency event, and every other live id re-warms each
+            // width it still needs in one measure call. The clear runs
+            // only on this token-matched path — a stale-token no-op
+            // above must not cost live registrations their warm cache.
+            // A measurement in flight during this teardown cannot
+            // repopulate the cleared cache: measure_text rechecks the
+            // id's token under this same guard before caching, and this
+            // removal already retired the token it snapshotted.
+            [NativeSdkMeasuredWidthCache() removeAllObjects];
+        }
+        return 1;
+    }
+}
+
+// The built-in-candidates half of font resolution: never consults the
+// registered tables, so callers that already hold a registered-face
+// snapshot (measure_text) fall back here without re-reading state the
+// snapshot fixed. Ids 3-6 are the reserved sans span variants (medium,
+// bold, italic, bold italic); everything else keeps the regular
+// sans/mono candidates. Resolved built-in fonts are cached per
+// (font id, size).
+static NSFont *NativeSdkBuiltInFontForFontId(unsigned long long value, CGFloat size) {
     static NSCache<NSString *, NSFont *> *cache = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -1863,6 +2135,19 @@ static NSFont *NativeSdkFontForFontId(unsigned long long value, CGFloat size) {
     return font;
 }
 
+// Resolves a canvas font id to the NSFont presentation draws with. Both
+// packet text drawing and native_sdk_appkit_measure_text go through this
+// resolution order (registered faces win, then the built-in candidates)
+// so measured layout and drawn glyphs share font resolution —
+// measure_text inlines the two halves around its width cache because it
+// must key that cache by the registration-token snapshot the first half
+// fixes.
+static NSFont *NativeSdkFontForFontId(unsigned long long value, CGFloat size) {
+    NSFont *registered = NativeSdkRegisteredFontForId(value, size);
+    if (registered) return registered;
+    return NativeSdkBuiltInFontForFontId(value, size);
+}
+
 static NSFont *NativeSdkPacketPreferredFont(NSDictionary *text, CGFloat size) {
     NSNumber *fontId = [text[@"font"] isKindOfClass:[NSNumber class]] ? text[@"font"] : nil;
     unsigned long long value = fontId ? fontId.unsignedLongLongValue : 1;
@@ -1880,19 +2165,58 @@ double native_sdk_appkit_measure_text(uint64_t font_id, double size, const char 
     @autoreleasepool {
         NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
         if (!value) return -1;
-        static NSCache<NSString *, NSNumber *> *widthCache = nil;
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            widthCache = [[NSCache alloc] init];
-            widthCache.countLimit = 16384;
-        });
-        NSString *key = [NSString stringWithFormat:@"%llu/%.3f/%@", (unsigned long long)font_id, (double)clamped, value];
+        NSCache<NSString *, NSNumber *> *widthCache = NativeSdkMeasuredWidthCache();
+        // The key carries the id's registration token so a face
+        // re-registered under the same id (a new runtime in this
+        // process) never serves a previous face's widths — see
+        // NativeSdkRegisteredFontTokens for why token, not eviction,
+        // invalidates this cache. Token and registered face come from
+        // ONE snapshot (one critical section — see
+        // NativeSdkRegisteredFontSnapshot): reading them under separate
+        // acquisitions let a registration land between the reads and
+        // cache the new face's width under the reusable token-0 key,
+        // serving stale registered widths in the unregistered state
+        // after teardown.
+        unsigned long long token = 0;
+        NSFont *registered = NativeSdkRegisteredFontSnapshot((unsigned long long)font_id, clamped, &token);
+        NSString *key = [NSString stringWithFormat:@"%llu/%llu/%.3f/%@", (unsigned long long)font_id, token, (double)clamped, value];
         NSNumber *cached = [widthCache objectForKey:key];
         if (cached) return cached.doubleValue;
-        NSFont *font = NativeSdkFontForFontId(font_id, clamped);
+        // A nil snapshot means built-in resolution — with token 0 by the
+        // snapshot's contract unless a live descriptor's CTFont creation
+        // failed, so token 0 only ever keys built-in widths. Shaping
+        // stays OUTSIDE the critical section: a registration or
+        // unregistration landing after the snapshot leaves this width
+        // stale but consistent, and the token recheck below drops the
+        // write instead of caching it.
+        NSFont *font = registered ?: NativeSdkBuiltInFontForFontId(font_id, clamped);
         if (!font) return -1;
         double width = [value sizeWithAttributes:@{ NSFontAttributeName : font }].width;
-        [widthCache setObject:@(width) forKey:key];
+        if (token == 0) {
+            // Token 0 is built-in resolution: built-in faces are never
+            // registered, so no unregister can ever clear widths keyed
+            // under it — this write needs no recheck.
+            [widthCache setObject:@(width) forKey:key];
+            return width;
+        }
+        // A registered-token width is cached only after RECHECKING the
+        // token under the guard. Unregister's only possible eviction is
+        // clearing the whole width cache, and shaping ran outside the
+        // critical section: an unconditional write here would land AFTER
+        // that clear whenever the teardown ran inside the shaping window,
+        // repopulating the cleared cache with a retired-token entry — one
+        // no lookup can ever serve (tokens never repeat) but that stays
+        // resident until memory pressure. A mismatch means the
+        // registration was torn down (or replaced) mid-shape — dropping
+        // the write costs one re-measure of a face that is already gone,
+        // and keeps teardown's cleared cache actually clear.
+        NSMutableDictionary<NSNumber *, id> *table = NativeSdkRegisteredFontDescriptors();
+        @synchronized (table) {
+            NSNumber *currentToken = NativeSdkRegisteredFontTokens()[@(font_id)];
+            if (currentToken && currentToken.unsignedLongLongValue == token) {
+                [widthCache setObject:@(width) forKey:key];
+            }
+        }
         return width;
     }
 }
@@ -1907,6 +2231,14 @@ double native_sdk_appkit_measure_text(uint64_t font_id, double size, const char 
 // call per text run replaces one measure_text round-trip per cluster of
 // every growing line prefix — the engine caches the batch, so a run is
 // typically shaped here once per content change, not once per frame.
+//
+// Unlike measure_text this needs no registration-token snapshot: it
+// memoizes nothing host-side (the engine caches the batch and
+// invalidates it by its own measure generation, bumped at every
+// registration), so each call resolves the font once and uses it
+// immediately — there is no (token, face) pairing that could tear
+// across lock acquisitions or outlive the registration it was read
+// from.
 int native_sdk_appkit_measure_text_advances(uint64_t font_id, double size, const char *text, size_t text_len, float *advances) {
     if (!text || text_len == 0 || !advances) return 0;
     CGFloat clamped = MAX(1, size);
@@ -5530,6 +5862,80 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
     [self queueScrollInputEvent:event deltaX:-event.scrollingDeltaX deltaY:-event.scrollingDeltaY];
 }
 
+- (void)magnifyWithEvent:(NSEvent *)event {
+    // Trackpad pinch, phase-explicit. A cancelled gesture folds into
+    // PINCH_END: pinch delivers incremental deltas the app applies as
+    // they arrive, so there is no un-committed transient to roll back
+    // the way pointer_cancel rolls back an in-flight press —
+    // cancellation just means "the delta stream stops here".
+    //
+    // Change deltas emit uncoalesced (no per-frame queue like scroll):
+    // the cumulative gesture scale is the PRODUCT of (1 + delta), and
+    // summing coalesced deltas would drift from what the fingers did.
+    //
+    // HOW TO READ NSEvent.magnification — settled; do not "fix" again.
+    // Apple's documentation contradicts itself: the NSEvent API
+    // reference's prose says to ADD each event's magnification to your
+    // scale factor, while Apple's own Event Handling Guide example
+    // MULTIPLIES (currentSize *= 1 + event.magnification). The de facto
+    // platform behavior is what the browser engines ship, and every
+    // engine reads raw magnification as the MULTIPLICATIVE per-event
+    // delta:
+    //   - WebKit, ViewGestureControllerMac.mm:
+    //       m_magnification += m_magnification * scaleWithResistance;
+    //     i.e. zoom *= 1 + event.magnification, per event.
+    //   - Chromium's mac gesture-event builder emits
+    //       pinch_update.scale = event.magnification + 1.0;
+    //     compounded multiplicatively downstream.
+    // Ruling: raw event.magnification IS the multiplicative per-event
+    // delta. This handler forwards it untransformed (per-event floor
+    // aside — see emitPinchChangeForEvent:), and the app-side product
+    // of (1 + scale) is the zoom users already experience for the same
+    // gesture in Safari and Chrome. Do NOT reintroduce a running-sum
+    // "additive normalization" here: it matches neither Apple's example
+    // nor any engine — a raw +0.25, +0.20 stream must land on
+    // 1.25 * 1.20 = 1.5, where a sum-normalized stream lands on 1.45.
+    //
+    // EVERY magnifyWithEvent: carries the magnification since the
+    // previous event — the terminal (Ended/Cancelled) one included —
+    // so each branch below must forward a nonzero magnification as a
+    // PINCH_CHANGE or the cumulative product diverges from what the
+    // OS delivered.
+    const NSEventPhase phase = event.phase;
+    if (phase & NSEventPhaseBegan) {
+        [self emitQueuedPointerMotionInputEvent];
+        self.pinchGestureActive = YES;
+        [self emitPinchInputEventWithKind:NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_BEGIN event:event magnification:0];
+        [self emitPinchChangeForEvent:event];
+        return;
+    }
+    if (phase & NSEventPhaseChanged) {
+        if (!self.pinchGestureActive) {
+            // A gesture already in flight when this view became the
+            // hit target skips Began; open the stream cleanly anyway.
+            self.pinchGestureActive = YES;
+            [self emitPinchInputEventWithKind:NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_BEGIN event:event magnification:0];
+        }
+        [self emitPinchChangeForEvent:event];
+        return;
+    }
+    if (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+        if (!self.pinchGestureActive) return;
+        self.pinchGestureActive = NO;
+        // The terminal event's nonzero magnification emits as a final
+        // PINCH_CHANGE before the end marker (a zero-magnification
+        // terminal event emits only PINCH_END). Cancelled takes the
+        // same path deliberately: our model applies deltas
+        // incrementally with no rollback (see above), so the honest
+        // stream reports every delta the OS measured, then says the
+        // gesture is over.
+        [self emitPinchChangeForEvent:event];
+        [self emitPinchInputEventWithKind:NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_END event:event magnification:0];
+        return;
+    }
+    // NSEventPhaseMayBegin / stationary phases carry no gesture fact.
+}
+
 - (void)keyDown:(NSEvent *)event {
     if ([self focusedTextAccessibilityElement]) {
         self.interpretedKeyEventEmittedInput = NO;
@@ -5708,6 +6114,59 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
                           button:0
                           deltaX:deltaX
                           deltaY:deltaY];
+}
+
+// --- Pinch change forwarding ---------------------------------------------
+// Raw event.magnification IS the wire's multiplicative per-event delta
+// (see the doctrine note at magnifyWithEvent:); it forwards untransformed.
+// One guard stands between the OS and the wire: a single event whose
+// magnification is at or below -1 would put a factor (1 + delta) <= 0 on
+// the wire — a zoom inverting through zero scale, which no physical pinch
+// can perform (only a driver/toolkit glitch could report it), and which
+// downstream products cannot recover from. Clamp PER EVENT to a floor
+// just above -1; the epsilon is 2^-10 (~0.001, exactly representable in
+// f32 and f64), so a glitched event's factor bottoms out at 2^-10 and
+// every emitted factor stays > 0.
+static const double NativeSdkPinchMagnificationFloor = -1.0 + 0x1p-10;
+
+static double NativeSdkClampedPinchMagnification(double magnification) {
+    return magnification < NativeSdkPinchMagnificationFloor ? NativeSdkPinchMagnificationFloor : magnification;
+}
+
+// Forward one magnify event's raw magnification as a PINCH_CHANGE
+// (nothing to emit when the event measured no magnification).
+- (void)emitPinchChangeForEvent:(NSEvent *)event {
+    const double magnification = NativeSdkClampedPinchMagnification(event.magnification);
+    if (magnification == 0) return;
+    [self emitPinchInputEventWithKind:NATIVE_SDK_APPKIT_GPU_INPUT_PINCH_CHANGE event:event magnification:magnification];
+}
+
+// Pinch input: the shared input-emit shape (converted point, top-left
+// origin flip, host timestamp, modifier flags) with the magnification
+// delta riding the event's `scale` field — unused (zero) on every other
+// input kind, so the runtime reads it unconditionally. The x/y point is
+// the POINTER anchor: AppKit reports gesture events at locationInWindow
+// (the pointer location), never a midpoint between the fingers — NSTouch
+// positions are trackpad-normalized and have no view-space meaning, and
+// zoom-at-cursor is the anchoring apps want.
+- (void)emitPinchInputEventWithKind:(NSInteger)kind event:(NSEvent *)event magnification:(double)magnification {
+    if (!self.host || self.surfaceLabel.length == 0 || !event) return;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat y = self.bounds.size.height - point.y;
+    const char *labelBytes = self.surfaceLabel.UTF8String ?: "";
+    [self.host emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_GPU_SURFACE_INPUT,
+        .window_id = self.windowId,
+        .timestamp_ns = NativeSdkTimestampNanoseconds(),
+        .x = point.x,
+        .y = y,
+        .scale = magnification,
+        .view_label = labelBytes,
+        .view_label_len = [self.surfaceLabel lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .shortcut_modifiers = NativeSdkModifierFlagsForEvent(event),
+        .input_kind = (int)kind,
+    }];
+    [self requestRetainedCanvasFrame];
 }
 
 // --- Native scroll drivers ---------------------------------------------
@@ -6277,6 +6736,8 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
     self.windowLabels = [[NSMutableDictionary alloc] init];
     self.deferredShowWindows = [[NSMutableDictionary alloc] init];
     self.windowClearColors = [[NSMutableDictionary alloc] init];
+    self.windowClosePolicies = [[NSMutableDictionary alloc] init];
+    self.policyHiddenWindows = [[NSMutableSet alloc] init];
     self.childWebViews = [[NSMutableDictionary alloc] init];
     self.nativeViews = [[NSMutableDictionary alloc] init];
     self.adoptedViewSurfaces = [[NSMutableDictionary alloc] init];
@@ -6294,6 +6755,7 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
 
     [self createWindowWithId:1 title:(windowTitle.length > 0 ? windowTitle : self.appName) label:self.windowLabel x:x y:y width:width height:height restoreFrame:restoreFrame resizable:resizable titlebarStyle:titlebarStyle showPolicy:showPolicy makeMain:YES];
     self.didShutdown = NO;
+    self.pendingPreRunStop = NO;
     self.observesApplicationActivation = NO;
 
     return self;
@@ -6503,6 +6965,14 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
 - (void)closeWindowWithId:(uint64_t)windowId {
     NSWindow *window = self.windows[@(windowId)];
     if (!window) return;
+    // A runtime-initiated close is the app DECIDING to close: it must
+    // not bounce off the window's own .hide close policy, so it skips
+    // performClose: (which runs windowShouldClose:) and closes
+    // directly — the full windowWillClose teardown still runs.
+    if ([self.windowClosePolicies[@(windowId)] intValue] == 1) {
+        [window close];
+        return;
+    }
     // performClose: simulates the titlebar close button, which a
     // chromeless (borderless) window does not have — AppKit just beeps.
     // Closing directly runs the same delegate teardown
@@ -6512,6 +6982,50 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
         return;
     }
     [window performClose:nil];
+}
+
+// close_policy .hide, the hiding half: order the window out (it keeps
+// its views, its webviews, and its host records — nothing tears down),
+// remember it as policy-hidden, and report the state on the frame
+// channel so the runtime's window table and the session journal both
+// carry the truth. orderOut composes with the host's bookkeeping where
+// close would not: the windows dictionary still owns the window, so
+// the count never reaches zero and no shutdown emits.
+- (void)hideWindowWithId:(uint64_t)windowId {
+    NSWindow *window = self.windows[@(windowId)];
+    if (!window) return;
+    [self.policyHiddenWindows addObject:@(windowId)];
+    [window orderOut:nil];
+    [self emitWindowFrameForWindowId:windowId open:YES];
+}
+
+// The counterpart show verb: bring a hidden (or merely unfocused)
+// window back to the glass and activate the app — the tray-menu
+// "Open" consequence and the Dock reopen both land here. Also clears a
+// pending present-before-show defer and a minimize, for the same
+// reason focusWindowWithId: does: the runtime asked for the window NOW.
+- (void)showWindowWithId:(uint64_t)windowId {
+    NSWindow *window = self.windows[@(windowId)];
+    if (!window) return;
+    [self.policyHiddenWindows removeObject:@(windowId)];
+    [self.deferredShowWindows removeObjectForKey:@(windowId)];
+    if (window.miniaturized) [window deminiaturize:nil];
+    [window makeKeyAndOrderFront:nil];
+    [NSApp activate];
+    [self emitWindowFrameForWindowId:windowId open:YES];
+    [self scheduleFrame];
+}
+
+// The Dock-icon reopen consequence: with no window visible, re-show
+// every window the .hide close policy hid. Returns whether any window
+// was re-shown (the app delegate then suppresses AppKit's default
+// reopen handling for exactly that case).
+- (BOOL)reopenPolicyHiddenWindows {
+    if (self.policyHiddenWindows.count == 0) return NO;
+    for (NSNumber *key in [self.policyHiddenWindows copy]) {
+        [self showWindowWithId:key.unsignedLongLongValue];
+    }
+    return YES;
 }
 
 // The real OS minimize verb, for app-drawn window controls (chromeless
@@ -8095,6 +8609,16 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
     self.callback = callback;
     self.context = context;
 
+    // The Dock-reopen delegate (close_policy .hide's re-show path).
+    // NSApp.delegate is free in this host — everything else rides
+    // notification observers — and NSApp does not retain it.
+    if (!NSApp.delegate) {
+        NativeSdkAppDelegate *reopenDelegate = [[NativeSdkAppDelegate alloc] init];
+        reopenDelegate.host = self;
+        self.reopenDelegate = reopenDelegate;
+        NSApp.delegate = reopenDelegate;
+    }
+
     // Present-before-show: a deferred startup window stays ordered out
     // here and appears when its first canvas present lands (or the
     // create-time fallback deadline fires).
@@ -8120,9 +8644,20 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
     [self startAppearanceObservers];
 
     [self emitEvent:(native_sdk_appkit_event_t){ .kind = NATIVE_SDK_APPKIT_EVENT_START }];
+    // A VALID quit can arrive during the START dispatch (an update that
+    // returns fx.quitApp() at boot). Pre-run there is no queue turn to
+    // defer it to, so native_sdk_appkit_request_stop parked it — and
+    // THIS is its drain point: emitShutdown + stop run at top level,
+    // after the START dispatch has committed to the session recorder,
+    // never nested inside it (a nested emit seals the journal before
+    // the start record commits and replay refuses the recording).
+    [self drainPendingPreRunStop];
     // A failed START handler requests shutdown synchronously, before the
     // run loop exists — [NSApp stop:] is a no-op there. Honor the request
-    // here instead of stranding a live app behind a blank window.
+    // here instead of stranding a live app behind a blank window. (That
+    // request is the HOST side's native_sdk_appkit_stop, which keeps its
+    // inline pre-run emit — distinct from the quit verb's pending flag
+    // drained above.)
     if (self.didShutdown) return;
     [self emitAppearanceChanged];
     [self emitResize];
@@ -8138,6 +8673,14 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
             [(NativeSdkMetalSurfaceView *)view flushQueuedFirstCanvasFrameRequestNow];
         }
     }
+
+    // The appearance/resize/window-frame emits and the synchronous
+    // first canvas frame above are pre-run dispatches too — a boot
+    // command's update (a TS core's first-frame command included) can
+    // return the quit verb during any of them. Drain the parked quit
+    // here at top level before the run-loop machinery arms; when it
+    // drains, the app never enters [NSApp run].
+    if ([self drainPendingPreRunStop]) return;
 
     // Terminations that bypass the host's own stop path — cmd+Q's
     // default NSApp terminate, an AppleScript quit — must still deliver
@@ -8199,6 +8742,22 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
                                            data1:0
                                            data2:0];
     [NSApp postEvent:event atStart:NO];
+}
+
+/* Drain the quit verb a pre-run dispatch parked (see
+ * native_sdk_appkit_request_stop): emitShutdown + stop at TOP LEVEL,
+ * strictly after the requesting dispatch returned, so the session
+ * recorder commits the requesting event before the shutdown record
+ * seals the journal. Answers YES only when it drained; a request that
+ * raced an already-emitted shutdown (a failed emit's inline stop) is
+ * consumed without a second emit. */
+- (BOOL)drainPendingPreRunStop {
+    if (!self.pendingPreRunStop) return NO;
+    self.pendingPreRunStop = NO;
+    if (self.didShutdown) return NO;
+    [self emitShutdown];
+    [self stop];
+    return YES;
 }
 
 - (void)emitEvent:(native_sdk_appkit_event_t)event {
@@ -8347,6 +8906,10 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
         .scale = window.backingScaleFactor,
         .open = open ? 1 : 0,
         .focused = window.isKeyWindow ? 1 : 0,
+        // The hidden flag reports host truth, not a parameter: every
+        // frame emit while a window sits in the policy-hidden set
+        // carries it, and hide/show flip the set before they emit.
+        .hidden = [self.policyHiddenWindows containsObject:@(windowId)] ? 1 : 0,
         .label = label.UTF8String,
         .label_len = [label lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
     }];
@@ -9765,8 +10328,58 @@ void native_sdk_appkit_wake(native_sdk_appkit_host_t *host) {
 
 void native_sdk_appkit_stop(native_sdk_appkit_host_t *host) {
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
-    [object emitShutdown];
-    [object stop];
+    /* The HOST side's shutdown request — a failed event emit asks for
+     * the teardown (see RunState.emit's catch in macos/root.zig). Not
+     * the quit verb's landing point: that is
+     * native_sdk_appkit_request_stop below. Queued while the run loop
+     * is live, so the emit lands on the next turn at top level; [NSApp
+     * run] drains the main queue and stop's posted wake event unwinds
+     * it, so a stop that is the last thing an app ever does still
+     * exits promptly. */
+    if (!NSApp.running) {
+        /* Before [NSApp run] there is no loop to drain the queue — a
+         * failed START handler requests shutdown synchronously (see
+         * runWithCallback's didShutdown check) and must keep getting
+         * the inline emit, or the request would strand until a run
+         * loop that may never start. */
+        [object emitShutdown];
+        [object stop];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [object emitShutdown];
+        [object stop];
+    });
+}
+
+void native_sdk_appkit_request_stop(native_sdk_appkit_host_t *host) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    /* The quit VERB's landing point (fx.quitApp). The verb arrives MID
+     * DISPATCH — some update returned it, so the runtime is still
+     * inside that event's dispatch. Emitting SHUTDOWN here would nest
+     * the shutdown dispatch inside the requester's: the session
+     * recorder commits nested events innermost-first and seals the
+     * journal on shutdown, so the nested seal makes the OUTER commit a
+     * no-op and the journal loses the very event (and model mutation)
+     * that quit the app — replay diverges. While the run loop is live,
+     * one main-queue hop delivers the identical emitShutdown + stop on
+     * the next loop turn, after the requesting dispatch has committed.
+     * Before [NSApp run] there is no queue turn that would drain in
+     * time — a quit from App.start's update, or from a boot command
+     * during the synchronous first canvas frame, must NOT fall back to
+     * an inline emit (the same nesting bug, just pre-run) — so the
+     * request parks in pendingPreRunStop and runWithCallback drains it
+     * at top level once the pre-run dispatch that carried it returns.
+     * (The inline pre-run emit lives only in native_sdk_appkit_stop
+     * above, for the host-side failed-START request.) */
+    if (!NSApp.running) {
+        object.pendingPreRunStop = YES;
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [object emitShutdown];
+        [object stop];
+    });
 }
 
 void native_sdk_appkit_load_webview(native_sdk_appkit_host_t *host, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback) {
@@ -9873,6 +10486,22 @@ int native_sdk_appkit_minimize_window(native_sdk_appkit_host_t *host, uint64_t w
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     if (!object.windows[@(window_id)]) return 0;
     [object miniaturizeWindowWithId:window_id];
+    return 1;
+}
+
+int native_sdk_appkit_show_window(native_sdk_appkit_host_t *host, uint64_t window_id) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    if (!object.windows[@(window_id)]) return 0;
+    [object showWindowWithId:window_id];
+    return 1;
+}
+
+int native_sdk_appkit_set_window_close_policy(native_sdk_appkit_host_t *host, uint64_t window_id, int close_policy) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    if (!object.windows[@(window_id)]) return 0;
+    // Applied right after create, like the content min-size floor —
+    // close handling is host window state fixed for the window's life.
+    object.windowClosePolicies[@(window_id)] = @(close_policy);
     return 1;
 }
 

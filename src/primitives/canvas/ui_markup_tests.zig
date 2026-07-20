@@ -673,22 +673,68 @@ test "gap on stacking containers is rejected with the teaching error" {
     }
 }
 
-test "the avatar image attribute validates as one binding, avatar-only" {
+test "the image attribute validates as one binding on avatar and image" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // One {binding} on avatar is the whole grammar.
-    var parser = markup.Parser.init(arena, "<row>\n  <avatar image=\"{user_image}\">CT</avatar>\n</row>");
-    try testing.expectEqual(@as(?markup.MarkupErrorInfo, null), markup.validate(try parser.parse()));
+    // One {binding} on avatar or the image leaf is the whole grammar.
+    const valid = [_][]const u8{
+        "<row>\n  <avatar image=\"{user_image}\">CT</avatar>\n</row>",
+        "<row>\n  <image image=\"{cover}\" width=\"120\" height=\"80\" label=\"Cover art\" />\n</row>",
+    };
+    for (valid) |source| {
+        var parser = markup.Parser.init(arena, source);
+        try testing.expectEqual(@as(?markup.MarkupErrorInfo, null), markup.validate(try parser.parse()));
+    }
 
     const cases = [_]struct { source: []const u8, message: []const u8 }{
         // Runtime image ids are model data, never markup literals.
-        .{ .source = "<row>\n  <avatar image=\"7\">CT</avatar>\n</row>", .message = markup.avatar_image_message },
-        .{ .source = "<row>\n  <avatar image=\"{a == b}\">CT</avatar>\n</row>", .message = markup.avatar_image_message },
-        // Scoped to avatar: the other image elements stay Zig views.
-        .{ .source = "<row>\n  <badge image=\"{user_image}\">3</badge>\n</row>", .message = markup.avatar_image_element_message },
-        .{ .source = "<column>\n  <panel image=\"{user_image}\" />\n</column>", .message = markup.avatar_image_element_message },
+        .{ .source = "<row>\n  <avatar image=\"7\">CT</avatar>\n</row>", .message = markup.image_binding_message },
+        .{ .source = "<row>\n  <avatar image=\"{a == b}\">CT</avatar>\n</row>", .message = markup.image_binding_message },
+        .{ .source = "<row>\n  <image image=\"7\" label=\"Art\" />\n</row>", .message = markup.image_binding_message },
+        // Scoped to the two ImageId-drawing widgets: anywhere else the
+        // attribute would be silently inert.
+        .{ .source = "<row>\n  <badge image=\"{user_image}\">3</badge>\n</row>", .message = markup.image_binding_element_message },
+        .{ .source = "<column>\n  <panel image=\"{user_image}\" />\n</column>", .message = markup.image_binding_element_message },
+        // ...and required on the leaf: an unbound image is statically
+        // dead markup (avatar keeps its initials fallback instead).
+        .{ .source = "<row>\n  <image label=\"Art\" />\n</row>", .message = markup.image_missing_image_message },
+        // The leaf takes no children (icon's policy): widget layout
+        // gives an image no child slots, so a nested caption would
+        // silently vanish instead of rendering.
+        .{ .source = "<row>\n  <image image=\"{cover}\" label=\"Art\"><text>Caption</text></image>\n</row>", .message = markup.image_children_message },
+        // ...and the rejection reads the RAW node: an extracted
+        // context-menu (host metadata on a pressable host) still counts
+        // as a child - the leaf takes no children at all, and both
+        // engines check the original node the same way.
+        .{ .source = "<row>\n  <image image=\"{cover}\" label=\"Art\" on-press=\"refresh\"><context-menu><menu-item on-press=\"refresh\">Reload</menu-item></context-menu></image>\n</row>", .message = markup.image_children_message },
+    };
+    for (cases) |case| {
+        var case_parser = markup.Parser.init(arena, case.source);
+        const info = markup.validate(try case_parser.parse()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(case.message, info.message);
+        try testing.expectEqual(@as(usize, 2), info.line);
+    }
+}
+
+test "the media-surface surface attribute validates as one binding, required, media-surface-only" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // One {binding} on media-surface is the whole grammar.
+    var parser = markup.Parser.init(arena, "<row>\n  <media-surface surface=\"{preview}\" label=\"Preview\" />\n</row>");
+    try testing.expectEqual(@as(?markup.MarkupErrorInfo, null), markup.validate(try parser.parse()));
+
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        // Surface ids are model data, never markup literals.
+        .{ .source = "<row>\n  <media-surface surface=\"7\" label=\"Preview\" />\n</row>", .message = markup.media_surface_surface_message },
+        .{ .source = "<row>\n  <media-surface surface=\"{a == b}\" label=\"Preview\" />\n</row>", .message = markup.media_surface_surface_message },
+        // Scoped to media-surface: anywhere else it would be inert.
+        .{ .source = "<row>\n  <panel surface=\"{preview}\" />\n</row>", .message = markup.media_surface_surface_element_message },
+        // ...and required: an unbound surface is statically dead markup.
+        .{ .source = "<row>\n  <media-surface label=\"Preview\" />\n</row>", .message = markup.media_surface_missing_surface_message },
     };
     for (cases) |case| {
         var case_parser = markup.Parser.init(arena, case.source);
@@ -785,6 +831,53 @@ test "overscroll validates as scroll-scoped with a closed value vocabulary" {
         .{
             .source = "<column>\n  <scroll overscroll=\"bouncy\">\n    <column><text>a</text></column>\n  </scroll>\n</column>",
             .message = markup.overscroll_value_message,
+        },
+    };
+    for (cases) |case| {
+        var parser = markup.Parser.init(arena, case.source);
+        const info = markup.validate(try parser.parse()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(case.message, info.message);
+        try testing.expect(info.line > 0);
+    }
+}
+
+test "tooltip-delay validates as tooltip-scoped beside anchor, and anchor accepts tooltip" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Valid: an anchored tooltip with a literal delay, a zero delay
+    // (instant show), a binding (resolved by the engines at build), and
+    // an anchored tooltip with no delay at all (the token default).
+    const valid_sources = [_][]const u8{
+        "<stack>\n  <button on-press=\"pressed\">Bold</button>\n  <tooltip anchor=\"above\" tooltip-delay=\"500\">Bold the selection</tooltip>\n</stack>",
+        "<stack>\n  <button on-press=\"pressed\">Bold</button>\n  <tooltip anchor=\"above\" tooltip-delay=\"0\">Bold the selection</tooltip>\n</stack>",
+        "<stack>\n  <button on-press=\"pressed\">Bold</button>\n  <tooltip anchor=\"below\" tooltip-delay=\"{delay}\">Bold the selection</tooltip>\n</stack>",
+        "<stack>\n  <button on-press=\"pressed\">Bold</button>\n  <tooltip anchor=\"above\">Bold the selection</tooltip>\n</stack>",
+    };
+    for (valid_sources) |source| {
+        var parser = markup.Parser.init(arena, source);
+        try testing.expectEqual(@as(?markup.MarkupErrorInfo, null), markup.validate(try parser.parse()));
+    }
+
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        // Hover intent exists only where the runtime owns visibility;
+        // anywhere else the delay is silently inert.
+        .{
+            .source = "<column>\n  <button on-press=\"pressed\" tooltip-delay=\"500\">Bold</button>\n</column>",
+            .message = markup.tooltip_delay_element_message,
+        },
+        // A delay beside no anchor shapes a hover-show that never
+        // happens: a static tooltip paints whenever the view renders it.
+        .{
+            .source = "<column>\n  <tooltip tooltip-delay=\"500\">Bold the selection</tooltip>\n</column>",
+            .message = markup.tooltip_delay_dependent_attr_message,
+        },
+        // Anchor stays scoped to its registry set; tooltip joining it
+        // must not open other elements.
+        .{
+            .source = "<column>\n  <badge anchor=\"above\">3</badge>\n</column>",
+            .message = markup.anchor_element_message,
         },
     };
     for (cases) |case| {
