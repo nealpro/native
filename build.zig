@@ -561,18 +561,15 @@ pub fn build(b: *std.Build) void {
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "update:function(options,patch)" },
         .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "update:function(options,patch)" },
     });
-    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-gpu-frame-emission-below-paint", "Verify the Linux GPU frame emission is scheduled below layout and paint priorities", &.{
-        // A saturated demand-driven frame loop (cycle cost > frame
-        // interval => every present re-arms at delay 0) scheduled at
-        // G_PRIORITY_DEFAULT would be ready on every main-loop
-        // iteration and starve GTK's layout/paint sources: presents
-        // land and queue_draw keeps inviting a repaint, but the glass
-        // freezes on stale pixels for as long as the loop stays armed.
-        // The emission must stay below GDK_PRIORITY_REDRAW so every
-        // presented frame paints before the next frame event.
-        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "view->gpu_emit_source = g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE," },
-        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "paint (GDK_PRIORITY_REDRAW," },
-        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static void native_sdk_gpu_surface_schedule_frame_emission" },
+    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-gpu-frame-emission-frame-clock", "Verify Linux GPU frame emission follows the GTK frame clock and coalesces pending work", &.{
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "gtk_widget_add_tick_callback(view->widget, native_sdk_gpu_surface_tick" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static gboolean native_sdk_gpu_surface_tick" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "view->gpu_frame_pending" },
+    });
+    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-gpu-dirty-pixel-present", "Verify Linux pixel presents scale and clip incremental dirty regions", &.{
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "floor(dirty_x * scale)" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "ceil(right * scale)" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "for (size_t row = y0; row < y1; row++)" },
     });
     addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-fractional-surface-scale", "Verify Linux GTK geometry uses the fractional GDK surface scale when available", &.{
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static double native_sdk_surface_scale(GdkSurface *surface)" },

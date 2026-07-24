@@ -169,24 +169,15 @@ typedef struct native_sdk_gtk_native_view {
     int gpu_buf_width;
     int gpu_buf_height;
     int gpu_buf_stride;
-    /* Pre-first-present placeholder pump ONLY: a repeating timeout that
-     * arms the scheduler below until the first present lands, then
-     * removes itself (the macOS host's placeholder display timer, in
-     * GLib terms). Steady state never ticks it. */
-    guint gpu_frame_timer;
-    /* ONE frame-event scheduler per surface (the macOS design): every
-     * producer that wants a frame event — runtime frame requests, pixel
-     * presents (the completion analog), the placeholder pump — funnels
-     * through native_sdk_gpu_surface_schedule_frame_emission, which keeps
-     * at most one emission in flight (gpu_emit_source is its GLib source)
-     * and fires it on the frame-interval grid anchored at
-     * gpu_last_emit_ns. Producers landing while one is queued fold into
-     * it: their facts (nonblank, sample color, buffer contents) are
-     * already view state when the emission fires. gpu_presented flips on
-     * the first present and retires the placeholder pump — from then on
-     * frames are demand-driven, so an idle surface emits ZERO frame
-     * events (the idle law the macOS host enforces). */
-    guint gpu_emit_source;
+    /* GTK frame-clock callback source, installed only while a frame is
+     * pending. Before the first present it remains active to bootstrap the
+     * runtime's initial render. */
+    guint gpu_frame_timer; /* GtkTickCallback source id */
+    int gpu_frame_pending;
+    /* ONE frame-event scheduler per surface: runtime requests and pixel
+     * presents coalesce through a GTK frame-clock callback. Producers that
+     * arrive while a tick is active set gpu_frame_pending; after the first
+     * successful present, an idle surface has no callback at all. */
     uint64_t gpu_last_emit_ns;
     int gpu_presented;
     uint64_t gpu_frame_index;
@@ -371,6 +362,7 @@ struct native_sdk_gtk_host {
 
 static void native_sdk_emit(native_sdk_gtk_host_t *host, native_sdk_gtk_event_t event);
 static gboolean native_sdk_nudge_chrome_requery(gpointer data);
+static gboolean native_sdk_gpu_surface_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data);
 static gboolean native_sdk_on_file_drop(GtkDropTarget *target, const GValue *value, double x, double y, gpointer data);
 static GtkWindow *native_sdk_parent_window(native_sdk_gtk_host_t *host);
 static const char *native_sdk_shortcut_key_for_keyval(guint keyval, char *buffer, size_t buffer_len, int *uses_implicit_shift);
@@ -754,13 +746,12 @@ static GtkWidget *native_sdk_make_native_widget(int kind, const char *label, con
  * runtime rasterizes canvas frames with the reference renderer and hands
  * RGBA8 buffers to native_sdk_gtk_present_gpu_surface_pixels, which converts
  * them into a premultiplied CAIRO_FORMAT_ARGB32 buffer and queues a redraw.
- * Frame events are DEMAND-DRIVEN through one scheduler per surface (the
- * macOS host's design): runtime frame requests and pixel presents each
- * arm a single grid-anchored emission, so an armed animation loop sees
- * one gpu_surface_frame per frame interval and an idle surface sees
- * none. Until the first present lands, a placeholder pump arms the same
- * scheduler every 16 ms (the runtime's install choreography rides the
- * first frame events), then removes itself. gpu_surface_resize rides
+ * Frame events are demand-driven through one scheduler per surface: runtime
+ * frame requests and pixel presents each arm a GTK frame-clock callback, so
+ * an active animation sees at most one gpu_surface_frame per compositor tick
+ * and an idle surface sees none. Until the first present lands, the callback
+ * remains armed so the runtime can bootstrap its first frame, then removes
+ * itself. gpu_surface_resize rides
  * the drawing area's resize/scale signals, no longer a poll. Pointer,
  * scroll, and key input map onto the same gpu_surface_input kinds the
  * AppKit host emits.
@@ -1045,41 +1036,13 @@ static void native_sdk_gpu_surface_emit_frame(native_sdk_gtk_native_view_t *view
     });
 }
 
-/* One-shot timeout body for the scheduled emission below. */
-static gboolean native_sdk_gpu_surface_emit_scheduled(gpointer data) {
-    native_sdk_gtk_native_view_t *view = data;
-    if (!view) return G_SOURCE_REMOVE;
-    /* Clear BEFORE emitting: the emission's engine dispatch may present
-     * and re-arm the scheduler, and that arm must see the slot free. */
-    view->gpu_emit_source = 0;
-    native_sdk_gpu_surface_emit_frame(view);
-    return G_SOURCE_REMOVE;
-}
-
-/* Schedule the surface's next frame event on the frame-interval grid.
- * At most one emission is ever in flight; producers arriving while it
- * is queued fold into it. Always fires through the main loop — a
- * request lands mid engine dispatch and a synchronous emission would
- * re-enter the engine — and the pacing clock's grid stamping keeps the
- * loop hop out of the period.
+/* Schedule one frame on GTK's compositor frame clock. Repeated producers
+ * coalesce in gpu_frame_pending, while the tick callback itself runs before
+ * layout and paint and avoids an extra main-loop timeout hop.
  *
- * The emission runs at G_PRIORITY_DEFAULT_IDLE (200), BELOW GTK's
- * layout (GTK_PRIORITY_RESIZE, 110) and paint (GDK_PRIORITY_REDRAW,
- * 120) sources — never at plain g_timeout_add's G_PRIORITY_DEFAULT (0).
- * The ordering is load-bearing: when an armed frame loop's cycle costs
- * more than one frame interval (a large software-rendered canvas),
- * every present re-arms at delay 0, and a default-priority timeout that
- * is ready on every main-loop iteration starves everything below it.
- * Presents keep landing in the retained pixel buffer and queue_draw
- * keeps requesting a repaint, but the paint source never dispatches:
- * the visible window freezes on stale glass for as long as the loop
- * stays armed, while input and model updates (also default priority)
- * keep flowing — layout and paint are the only casualties, so a resize
- * during the stall does not even re-layout. At idle priority the
- * pending paint and relayout win each cycle instead, so every presented
- * frame reaches the glass before the next frame event spins the engine
- * again. The idle law is untouched: nothing here ticks periodically,
- * an emission still exists only when a producer armed one.
+ * GTK owns ordering relative to layout and paint for the tick callback. The
+ * idle law is untouched: after the first present, no callback remains unless
+ * a producer requests another frame.
  *
  * No occluded/minimized throttle here, DELIBERATELY. The macOS host
  * paces completions to a ~1 Hz heartbeat while the window is occluded
@@ -1096,28 +1059,33 @@ static gboolean native_sdk_gpu_surface_emit_scheduled(gpointer data) {
  * hosts: heartbeat while hidden, immediate re-arm on reveal. */
 static void native_sdk_gpu_surface_schedule_frame_emission(native_sdk_gtk_native_view_t *view) {
     if (!view || !view->widget || !view->window || !view->window->host) return;
-    if (view->gpu_emit_source) return;
-    const uint64_t now = native_sdk_gpu_timestamp_ns();
-    uint64_t delay_ns = 0;
-    if (view->gpu_last_emit_ns > 0 && now < view->gpu_last_emit_ns + NATIVE_SDK_GTK_GPU_FRAME_INTERVAL_NS) {
-        delay_ns = view->gpu_last_emit_ns + NATIVE_SDK_GTK_GPU_FRAME_INTERVAL_NS - now;
-    }
-    view->gpu_emit_source = g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE, (guint)((delay_ns + 500000ull) / 1000000ull), native_sdk_gpu_surface_emit_scheduled, view, NULL);
+    view->gpu_frame_pending = 1;
+    if (!view->gpu_frame_timer)
+        view->gpu_frame_timer = gtk_widget_add_tick_callback(view->widget, native_sdk_gpu_surface_tick, view, NULL);
 }
 
-/* Placeholder pump: arms the scheduler every 16 ms until the first
- * present lands, so the runtime's install choreography (fonts, first
- * rebuild, first present) has frame events to ride before any producer
- * exists. The first present retires it; steady state never ticks it. */
-static gboolean native_sdk_gpu_surface_placeholder_tick(gpointer data) {
+/* GTK's tick callback runs in the frame-clock phase immediately before layout
+ * and paint. Keeping the callback installed only while a frame is pending
+ * makes presents compositor-paced without creating a permanent 60 Hz source.
+ * The first-frame bootstrap remains active until the first successful present
+ * gives the runtime a real frame to drive from. */
+static gboolean native_sdk_gpu_surface_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
+    (void)widget;
     native_sdk_gtk_native_view_t *view = data;
-    if (!view || !view->widget || !view->window || !view->window->host) return G_SOURCE_REMOVE;
-    if (view->gpu_presented) {
+    if (!view || !view->widget || !view->window || !view->window->host) {
+        if (view) view->gpu_frame_timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (!view->gpu_frame_pending && view->gpu_presented) {
         view->gpu_frame_timer = 0;
         return G_SOURCE_REMOVE;
     }
-    native_sdk_gpu_surface_schedule_frame_emission(view);
-    return G_SOURCE_CONTINUE;
+    view->gpu_frame_pending = 0;
+    native_sdk_gpu_surface_emit_frame(view);
+    if (!view->gpu_presented) view->gpu_frame_pending = 1;
+    if (!view->gpu_frame_pending) view->gpu_frame_timer = 0;
+    (void)clock;
+    return view->gpu_frame_pending ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
 }
 
 /* GtkDrawingArea resize: report the new logical size immediately (the
@@ -1427,18 +1395,14 @@ static void native_sdk_setup_gpu_surface_view(native_sdk_gtk_native_view_t *view
     g_signal_connect(view->widget, "resize", G_CALLBACK(native_sdk_gpu_surface_resized), view);
 
     gtk_widget_grab_focus(view->widget);
-    view->gpu_frame_timer = g_timeout_add(16, native_sdk_gpu_surface_placeholder_tick, view);
+    native_sdk_gpu_surface_schedule_frame_emission(view);
 }
 
 static void native_sdk_teardown_gpu_surface_view(native_sdk_gtk_native_view_t *view) {
     if (!view) return;
     if (view->gpu_frame_timer) {
-        g_source_remove(view->gpu_frame_timer);
+        if (view->widget) gtk_widget_remove_tick_callback(view->widget, view->gpu_frame_timer);
         view->gpu_frame_timer = 0;
-    }
-    if (view->gpu_emit_source) {
-        g_source_remove(view->gpu_emit_source);
-        view->gpu_emit_source = 0;
     }
     if (view->widget && view->kind == NATIVE_SDK_GTK_VIEW_GPU_SURFACE) {
         gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(view->widget), NULL, NULL, NULL);
@@ -3678,12 +3642,6 @@ int native_sdk_gtk_request_gpu_surface_frame(native_sdk_gtk_host_t *host, uint64
 }
 
 int native_sdk_gtk_present_gpu_surface_pixels(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, size_t width, size_t height, double scale, int has_dirty_rect, double dirty_x, double dirty_y, double dirty_width, double dirty_height, const uint8_t *rgba8, size_t rgba8_len) {
-    (void)scale;
-    (void)has_dirty_rect;
-    (void)dirty_x;
-    (void)dirty_y;
-    (void)dirty_width;
-    (void)dirty_height;
     native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
     char *label_copy = label_len > 0 ? native_sdk_strndup(label, label_len) : NULL;
     native_sdk_gtk_native_view_t *view = native_sdk_find_native_view(win, label_copy);
@@ -3695,6 +3653,8 @@ int native_sdk_gtk_present_gpu_surface_pixels(native_sdk_gtk_host_t *host, uint6
 
     const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, (int)width);
     if (stride <= 0) return 0;
+    int full_copy = !has_dirty_rect || !view->gpu_argb ||
+        view->gpu_buf_width != (int)width || view->gpu_buf_height != (int)height || view->gpu_buf_stride != stride;
     if (view->gpu_buf_width != (int)width || view->gpu_buf_height != (int)height || view->gpu_buf_stride != stride || !view->gpu_argb) {
         unsigned char *buffer = malloc((size_t)stride * height);
         if (!buffer) return 0;
@@ -3705,11 +3665,30 @@ int native_sdk_gtk_present_gpu_surface_pixels(native_sdk_gtk_host_t *host, uint6
         view->gpu_buf_stride = stride;
     }
 
-    /* Straight RGBA8 -> premultiplied native-endian ARGB32 for cairo. */
-    for (size_t row = 0; row < height; row++) {
+    size_t x0 = 0, y0 = 0, x1 = width, y1 = height;
+    if (!full_copy) {
+        if (!isfinite(scale) || scale <= 0 || !isfinite(dirty_x) || !isfinite(dirty_y) ||
+            !isfinite(dirty_width) || !isfinite(dirty_height) || dirty_width <= 0 || dirty_height <= 0) {
+            full_copy = 1;
+        } else {
+            const double right = dirty_x + dirty_width;
+            const double bottom = dirty_y + dirty_height;
+            x0 = (size_t)fmin((double)width, fmax(0.0, floor(dirty_x * scale)));
+            y0 = (size_t)fmin((double)height, fmax(0.0, floor(dirty_y * scale)));
+            x1 = (size_t)fmin((double)width, ceil(right * scale));
+            y1 = (size_t)fmin((double)height, ceil(bottom * scale));
+            if (x0 >= x1 || y0 >= y1) return 1;
+        }
+    }
+    if (full_copy) x0 = y0 = 0, x1 = width, y1 = height;
+
+    /* Straight RGBA8 -> premultiplied native-endian ARGB32. Incremental
+     * frames convert only the dirty pixel rectangle; the retained pixel
+     * buffer keeps all pixels outside it intact. */
+    for (size_t row = y0; row < y1; row++) {
         const uint8_t *src = rgba8 + row * width * 4;
         uint32_t *dst = (uint32_t *)(view->gpu_argb + (size_t)row * (size_t)stride);
-        for (size_t col = 0; col < width; col++) {
+        for (size_t col = x0; col < x1; col++) {
             const uint32_t r = src[col * 4 + 0];
             const uint32_t g = src[col * 4 + 1];
             const uint32_t b = src[col * 4 + 2];
@@ -3735,8 +3714,8 @@ int native_sdk_gtk_present_gpu_surface_pixels(native_sdk_gtk_host_t *host, uint6
     /* A present is the completion producer on the surface's single
      * frame-event scheduler: the completion event it arms is what
      * drives the runtime's frame loop (an armed animation presents,
-     * this echo steps it again). The first present also retires the
-     * placeholder pump — from here on frames exist only on demand. */
+     * this echo steps it again). The first present allows the callback
+     * to become fully demand-driven. */
     view->gpu_presented = 1;
     native_sdk_gpu_surface_schedule_frame_emission(view);
     return 1;
